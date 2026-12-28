@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import platform
+import re
 import subprocess
 import tempfile
 import threading
@@ -21,6 +22,9 @@ import soundfile as sf
 MODEL_DIR = Path(__file__).resolve().parent / "models"
 KOKORO_MODEL = MODEL_DIR / "kokoro-v1.0.onnx"
 KOKORO_VOICES = MODEL_DIR / "voices-v1.0.bin"
+
+RE_KANA = re.compile(r"[\u3040-\u30FF]")
+RE_CJK = re.compile(r"[\u4E00-\u9FFF]")
 
 
 class LocalTTSEngine:
@@ -62,11 +66,17 @@ class LocalTTSEngine:
             return np.zeros(0, dtype=np.int16), 24000, "none"
 
         kokoro = self._ensure_kokoro()
-        # Phase 2.5 Honesty Fix:
-        # kokoro-onnx's bundled espeak-ng phonemizer lacks Japanese Kanji G2P (reads Kanji aloud as "Chinese letter").
-        # Only route English to local-kokoro until pyopenjtalk/misaki[ja] is integrated;
-        # route Japanese & Chinese cleanly to 100% offline macOS Kyoko/Tingting and report `local-macos-say` truthfully!
-        if kokoro is not None and lang not in ("ja", "zh", "zh-CN"):
+        # Phase 2.5+ Honesty & CJK Safety Fix:
+        # kokoro-onnx's bundled espeak-ng phonemizer lacks Japanese/Chinese CJK G2P (reads CJK glyphs aloud as "Chinese letter").
+        # Detect actual script so mixed/Chinese/Japanese utterances NEVER go to en-us Kokoro:
+        if RE_KANA.search(clean):
+            eff_lang = "ja"
+        elif RE_CJK.search(clean):
+            eff_lang = "ja" if lang == "ja" else "zh"
+        else:
+            eff_lang = "en" if lang in ("", "en", "mixed") else lang
+
+        if kokoro is not None and eff_lang == "en":
             try:
                 if accent == "uk":
                     k_lang = "en-gb"
@@ -81,9 +91,9 @@ class LocalTTSEngine:
                     pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
                     return pcm, int(sr), "local-kokoro"
             except Exception as exc:
-                print(f"[local-tts] kokoro fallback for lang={lang}: {exc}")
+                print(f"[local-tts] kokoro fallback for lang={eff_lang}: {exc}")
 
-        pcm, sr = self._macos_say_pcm(clean, lang=lang, accent=accent, sample_rate=24000)
+        pcm, sr = self._macos_say_pcm(clean, lang=eff_lang, accent=accent, sample_rate=24000)
         return pcm, sr, "local-macos-say"
 
     def synthesize_pcm24k(self, text: str, lang: str = "en", accent: str = "us", voice: str = "") -> tuple[np.ndarray, int]:

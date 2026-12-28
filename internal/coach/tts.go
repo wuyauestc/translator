@@ -151,6 +151,13 @@ func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, 
 		}
 		lastErr = err
 	}
+	// 3. Automatic offline fallback when Wi-Fi/network is disconnected even if user forgot to toggle OfflineStrict!
+	if data, ct, backend, err := t.fetchLocalEngineTTS(ctx, clean, lang, accent, cfg.Local); err == nil && len(data) > 300 {
+		return data, ct, backend, nil
+	}
+	if data, ct, err := t.synthesizeMacOffline(ctx, clean, lang, accent); err == nil && len(data) > 300 {
+		return data, ct, "local-macos-say", nil
+	}
 	if lastErr == nil {
 		lastErr = errors.New("TTS 音频获取失败")
 	}

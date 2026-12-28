@@ -838,7 +838,12 @@ async def ws_local_live(ws: WebSocket):
                 return
             if t4_first_clause is None:
                 t4_first_clause = time.perf_counter()
-            reply_lang = "ja" if (lang == "ja" or RE_KANA.search(spoken)) else "en"
+            if RE_KANA.search(spoken):
+                reply_lang = "ja"
+            elif RE_HAN.search(spoken):
+                reply_lang = "ja" if lang == "ja" else "zh"
+            else:
+                reply_lang = "ja" if lang == "ja" else "en"
             voice = tts_voice_ja if reply_lang == "ja" else tts_voice_en
             pcm, sr, backend = await asyncio.to_thread(tts_engine.synthesize_pcm24k_with_meta, spoken, reply_lang, accent, voice)
             used_tts_backend = backend

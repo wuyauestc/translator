@@ -281,20 +281,64 @@ window.EchoAudio = (function () {
     }
   }
 
-  // Broadcast TTS player with pitch-preserved slow speed & strict offline anti-leakage guard
+  // Broadcast TTS player with pitch-preserved slow speed, WebAudio autoplay-expiration rescue & strict offline guard
   let activeAudioEl = null;
+  let activeWebAudioSrc = null;
+  let ttsAudioCtx = null;
   let globalOfflineStrict = false;
+
+  function unlockTTS() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!ttsAudioCtx || ttsAudioCtx.state === 'closed') {
+      try { ttsAudioCtx = new AudioCtx(); } catch (_) { return; }
+    }
+    if (ttsAudioCtx.state === 'suspended') {
+      ttsAudioCtx.resume().catch(() => {});
+    }
+  }
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    const autoUnlock = () => unlockTTS();
+    window.addEventListener('pointerdown', autoUnlock, { passive: true });
+    window.addEventListener('keydown', autoUnlock, { passive: true });
+  }
 
   function setOfflineStrict(enabled) {
     globalOfflineStrict = Boolean(enabled);
   }
 
   function stopTTS() {
+    if (activeWebAudioSrc) {
+      try { activeWebAudioSrc.stop(); } catch (_) {}
+      activeWebAudioSrc = null;
+    }
     if (activeAudioEl) {
       try { activeAudioEl.pause(); activeAudioEl.src = ''; } catch (_) {}
       activeAudioEl = null;
     }
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  }
+
+  async function playUrlViaWebAudio(url, finalRate) {
+    unlockTTS();
+    if (!ttsAudioCtx) throw new Error('no AudioContext');
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const arr = await resp.arrayBuffer();
+    const buf = await ttsAudioCtx.decodeAudioData(arr);
+    await new Promise((resolve) => {
+      const src = ttsAudioCtx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = finalRate;
+      src.connect(ttsAudioCtx.destination);
+      activeWebAudioSrc = src;
+      src.onended = () => {
+        if (activeWebAudioSrc === src) activeWebAudioSrc = null;
+        resolve();
+      };
+      src.start(0);
+    });
   }
 
   async function speakTTS({ text, lang = 'en', accent = 'us', rate = 1.0, slow = false, offlineStrict } = {}) {
@@ -303,8 +347,8 @@ window.EchoAudio = (function () {
     stopTTS();
     const strict = typeof offlineStrict === 'boolean' ? offlineStrict : globalOfflineStrict;
     const finalRate = slow ? Math.max(0.68, Number((rate * 0.75).toFixed(2))) : rate;
+    const url = `/api/tts?lang=${encodeURIComponent(lang)}&accent=${encodeURIComponent(accent)}&text=${encodeURIComponent(clean.slice(0, 320))}`;
     try {
-      const url = `/api/tts?lang=${encodeURIComponent(lang)}&accent=${encodeURIComponent(accent)}&text=${encodeURIComponent(clean.slice(0, 320))}`;
       const audio = new Audio(url);
       activeAudioEl = audio;
       audio.playbackRate = finalRate;
@@ -316,7 +360,15 @@ window.EchoAudio = (function () {
         audio.play().catch(reject);
       });
       return { ok: true, backend: 'api-tts' };
-    } catch (_) {}
+    } catch (err) {
+      // Rescue delayed auto-play replies (e.g. after 6-8s local LLM turn) when browser blocks HTMLAudioElement with NotAllowedError!
+      if (err && err.name === 'NotAllowedError') {
+        try {
+          await playUrlViaWebAudio(url, finalRate);
+          return { ok: true, backend: 'api-tts-webaudio' };
+        } catch (_) {}
+      }
+    }
 
     // Phase 2.5 Strict Offline Anti-Leakage:
     // Under OfflineStrict, NEVER fall back to browser speechSynthesis cloud/non-local voices!
@@ -415,6 +467,7 @@ window.EchoAudio = (function () {
     encodeWAV,
     PCMPlayer,
     MicCapture,
+    unlockTTS,
     setOfflineStrict,
     speakTTS,
     compareSelfAndTTS,
