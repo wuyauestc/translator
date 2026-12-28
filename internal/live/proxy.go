@@ -24,12 +24,13 @@ var upgrader = websocket.Upgrader{
 }
 
 type clientMsg struct {
-	Type string  `json:"type"` // audio | text | end_turn | interrupt
-	Data string  `json:"data"`
-	Text string  `json:"text"`
-	T0Ms float64 `json:"t0Ms,omitempty"`
-	T1Ms float64 `json:"t1Ms,omitempty"`
-	Mode string  `json:"mode,omitempty"`
+	Type          string  `json:"type"` // audio | text | end_turn | interrupt
+	Data          string  `json:"data"`
+	Text          string  `json:"text"`
+	T0Ms          float64 `json:"t0Ms,omitempty"`
+	T1Ms          float64 `json:"t1Ms,omitempty"`
+	Mode          string  `json:"mode,omitempty"`
+	ClientTurnSeq int64   `json:"clientTurnSeq,omitempty"`
 }
 
 type cloudSessionHandle struct {

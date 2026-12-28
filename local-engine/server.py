@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
+from contextlib import contextmanager
 import gc
 import io
 import json
@@ -29,7 +31,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from acoustic import analyze_acoustic_pair, decode_base64_audio
-from hybrid_asr import HybridASRClient, is_hybrid_available, is_hybrid_requested
+from hybrid_asr import HybridASRClient, check_hybrid_readiness, is_hybrid_available, is_hybrid_requested
 from tts_engine import LocalTTSEngine
 
 app = FastAPI(title="EchoTalk Local Offline Engine", version="2.6")
@@ -182,6 +184,40 @@ class ModelHub:
             if is_hybrid_available()
             else DEFAULT_FALLBACK_WHISPER
         )
+        self.last_asr_fallback_reason = ""
+        self._live_asr_lock = threading.Lock()
+        self._live_turn_asr: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._live_urgent_lock = threading.Lock()
+        self._live_urgent_count = 0
+
+    @contextmanager
+    def live_priority(self):
+        with self._live_urgent_lock:
+            self._live_urgent_count += 1
+        try:
+            yield
+        finally:
+            with self._live_urgent_lock:
+                self._live_urgent_count = max(0, self._live_urgent_count - 1)
+
+    def has_live_priority_waiter(self) -> bool:
+        return self._live_urgent_count > 0
+
+    def remember_live_turn_asr(self, turn_id: str, asr_result: dict[str, Any]) -> None:
+        if not turn_id:
+            return
+        with self._live_asr_lock:
+            self._live_turn_asr[turn_id] = dict(asr_result)
+            self._live_turn_asr.move_to_end(turn_id)
+            while len(self._live_turn_asr) > 24:
+                self._live_turn_asr.popitem(last=False)
+
+    def get_live_turn_asr(self, turn_id: str) -> dict[str, Any] | None:
+        if not turn_id:
+            return None
+        with self._live_asr_lock:
+            item = self._live_turn_asr.get(turn_id)
+            return dict(item) if item is not None else None
 
     def ensure_llm(self, model_name: str):
         target = (model_name or DEFAULT_LLM_MODEL).strip()
@@ -234,25 +270,39 @@ class ModelHub:
         audio_np = np.ascontiguousarray(audio_np, dtype=np.float32)
 
         t0 = time.time()
-        use_hybrid = is_hybrid_requested(w_model) and is_hybrid_available()
+        total_dur_sec = round(len(audio_np) / 16000.0, 2)
+        want_hybrid = is_hybrid_requested(w_model)
+        fallback_reason = ""
+        h_res: dict[str, Any] | None = None
         raw_segs: list[dict[str, Any]] = []
 
-        if use_hybrid:
-            try:
-                with self.gpu_lock:
-                    self.state = "asr"
-                    h_res = self.hybrid_asr.transcribe_16k(audio_np, target_lang)
-            finally:
-                self.state = "idle"
+        if want_hybrid:
+            if is_hybrid_available():
+                try:
+                    with self.gpu_lock:
+                        self.state = "asr"
+                        h_res = self.hybrid_asr.transcribe_16k(audio_np, target_lang)
+                except Exception as exc:
+                    fallback_reason = f"hybrid_worker_error: {exc}"
+                    self.hybrid_asr.shutdown()
+                    h_res = None
+                finally:
+                    self.state = "idle"
+            else:
+                _, reason_detail = check_hybrid_readiness()
+                fallback_reason = f"hybrid_unavailable: {reason_detail}"
+
+        if h_res is not None:
             text = (h_res.get("text") or "").strip()
             detected_lang = h_res.get("detectedLang") or h_res.get("mixedDetected") or target_lang or "en"
             used_backend = f"hybrid-phase26:{h_res.get('route', 'auto')}"
+            self.last_asr_fallback_reason = ""
         else:
             import mlx_whisper
 
-            # Release warm hybrid worker RAM immediately if user explicitly switched to classic Whisper
+            # Release warm hybrid worker RAM if switching to Whisper or recovering from failure (NEVER fall back to cloud!)
             self.hybrid_asr.shutdown()
-            w_repo = DEFAULT_FALLBACK_WHISPER if is_hybrid_requested(w_model) else w_model
+            w_repo = DEFAULT_FALLBACK_WHISPER if want_hybrid else w_model
             if target_lang == "ja":
                 init_prompt = "こんにちは、今天は日本語と中文で話します。"
             else:
@@ -277,28 +327,61 @@ class ModelHub:
                 text = ""
             raw_segs = result.get("segments") or []
             detected_lang = result.get("language") or target_lang or "en"
-            used_backend = f"whisper:{w_repo}"
+            used_backend = f"whisper-fallback:{w_repo}" if fallback_reason else f"whisper:{w_repo}"
+            self.last_asr_fallback_reason = fallback_reason
 
         self.last_asr_backend = used_backend
 
         segs_out: list[dict[str, Any]] = []
         has_zh = False
-        if not raw_segs and text:
-            raw_segs = [{"start": 0.0, "end": round(len(audio_np) / 16000.0, 2), "text": text}]
 
-        for seg in raw_segs:
-            st = (seg.get("text") or "").strip()
-            if not st:
-                continue
-            start_s = float(seg.get("start", 0.0))
-            end_s = float(seg.get("end", start_s))
-            sub_spans = split_and_classify_utterance(st, max(0.0, end_s - start_s), target_lang, start_offset=start_s)
-            for sp in sub_spans:
-                if sp["lang"] in ("zh", "mixed"):
+        if h_res is not None and isinstance(h_res.get("segments"), list) and len(h_res["segments"]) > 0:
+            # P0-3: Directly preserve worker's structured CTC spans, provenance, & non-scorable flags!
+            for seg in h_res["segments"]:
+                sp = dict(seg)
+                if sp.get("source") == "sensevoice_ja_ctc" and has_chinese_bridge(sp.get("text", ""), "ja"):
+                    # SenseVoice ja CTC occasionally emits direct Simplified Chinese (e.g. '充电的地方') at high CTC prob
+                    dur_s = max(0.0, float(sp.get("end", 0.0)) - float(sp.get("start", 0.0)))
+                    for sub_sp in split_and_classify_utterance(sp.get("text", ""), dur_s, "ja", start_offset=float(sp.get("start", 0.0))):
+                        if sub_sp.get("lang") in ("zh", "mixed"):
+                            has_zh = True
+                            sub_sp["scorable"] = False
+                        segs_out.append(sub_sp)
+                    continue
+                if sp.get("lang") in ("zh", "mixed"):
+                    has_zh = True
+                    sp["scorable"] = False
+                if sp.get("uncertain"):
+                    sp["scorable"] = False
+                segs_out.append(sp)
+            if h_res.get("replaced"):
+                has_zh = True
+        elif h_res is not None and text and (h_res.get("replaced") or h_res.get("slots")):
+            # P0-3 fallback when worker/mock supplied `replaced` or `slots` without full `segments`:
+            # Carve out every replaced/disputed interval by exact character offsets (zero whitespace reliance!)
+            carved = _carve_hybrid_intervals(text, total_dur_sec, target_lang, h_res.get("slots") or h_res.get("replaced") or [])
+            for sp in carved:
+                if sp.get("lang") in ("zh", "mixed"):
                     has_zh = True
                 segs_out.append(sp)
+            if h_res.get("replaced"):
+                has_zh = True
+        else:
+            if not raw_segs and text:
+                raw_segs = [{"start": 0.0, "end": total_dur_sec, "text": text}]
+            for seg in raw_segs:
+                st = (seg.get("text") or "").strip()
+                if not st:
+                    continue
+                start_s = float(seg.get("start", 0.0))
+                end_s = float(seg.get("end", start_s))
+                sub_spans = split_and_classify_utterance(st, max(0.0, end_s - start_s), target_lang, start_offset=start_s)
+                for sp in sub_spans:
+                    if sp["lang"] in ("zh", "mixed"):
+                        has_zh = True
+                    segs_out.append(sp)
 
-        return {
+        resp_out: dict[str, Any] = {
             "ok": True,
             "verbatimTranscript": text,
             "detectedLang": detected_lang,
@@ -307,6 +390,11 @@ class ModelHub:
             "segments": segs_out,
             "latencyMs": int((time.time() - t0) * 1000),
         }
+        if fallback_reason:
+            resp_out["asrFallbackReason"] = fallback_reason
+        if h_res is not None and h_res.get("replaced"):
+            resp_out["replacedSpans"] = h_res["replaced"]
+        return resp_out
 
     def generate_text(
         self,
@@ -316,36 +404,66 @@ class ModelHub:
         temperature: float = 0.3,
         task: str = "coach",
     ) -> tuple[str, str, int]:
-        from mlx_lm import generate
+        from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
 
         if task == "reflection":
             # 3-State Memory Scheduler: unload warm ASR worker before deep session reflection
             self.hybrid_asr.shutdown()
 
-        with self.gpu_lock:
-            self.state = task
-            model, tokenizer = self.ensure_llm(model_name)
-            # Strict invariant: prompt_tokens + effective_max_tokens <= MAX_CONTEXT_TOKENS (4096) for EVERY task!
-            effective_max_tokens = min(max(64, int(max_tokens)), MAX_CONTEXT_TOKENS // 2)
-            sys_prompt = messages[0]["content"] if messages and messages[0].get("role") == "system" else ""
-            hist = messages[1:] if messages and messages[0].get("role") == "system" else messages
-            budgeted, prompt_tokens = trim_messages_to_token_budget(
-                tokenizer,
-                sys_prompt,
-                hist,
-                max_context_tokens=MAX_CONTEXT_TOKENS,
-                reserve_gen_tokens=effective_max_tokens,
-                enable_thinking=False,
-            )
-            prompt = self.format_prompt(tokenizer, budgeted, enable_thinking=False)
-            sampler = make_sampler(temp=max(0.0, float(temperature)))
-            raw = generate(model, tokenizer, prompt=prompt, max_tokens=effective_max_tokens, sampler=sampler, verbose=False)
-            _clear_mlx_cache()
-            if task == "reflection":
-                gc.collect()
-            self.state = "idle"
-            return strip_think_tags(raw), self.llm_name, prompt_tokens
+        is_background = task in ("coach", "annotate")
+        max_attempts = 3 if is_background else 1
+
+        for attempt in range(max_attempts):
+            if is_background:
+                while self.has_live_priority_waiter():
+                    time.sleep(0.025)
+
+            preempted = False
+            pieces: list[str] = []
+            prompt_tokens = 0
+            with self.gpu_lock:
+                if is_background and attempt < max_attempts - 1 and self.has_live_priority_waiter():
+                    preempted = True
+                else:
+                    self.state = task
+                    try:
+                        model, tokenizer = self.ensure_llm(model_name)
+                        # Strict invariant: prompt_tokens + effective_max_tokens <= MAX_CONTEXT_TOKENS (4096) for EVERY task!
+                        effective_max_tokens = min(max(64, int(max_tokens)), MAX_CONTEXT_TOKENS // 2)
+                        sys_prompt = messages[0]["content"] if messages and messages[0].get("role") == "system" else ""
+                        hist = messages[1:] if messages and messages[0].get("role") == "system" else messages
+                        budgeted, prompt_tokens = trim_messages_to_token_budget(
+                            tokenizer,
+                            sys_prompt,
+                            hist,
+                            max_context_tokens=MAX_CONTEXT_TOKENS,
+                            reserve_gen_tokens=effective_max_tokens,
+                            enable_thinking=False,
+                        )
+                        prompt = self.format_prompt(tokenizer, budgeted, enable_thinking=False)
+                        sampler = make_sampler(temp=max(0.0, float(temperature)))
+                        for resp in stream_generate(
+                            model,
+                            tokenizer,
+                            prompt=prompt,
+                            max_tokens=effective_max_tokens,
+                            sampler=sampler,
+                        ):
+                            if is_background and attempt < max_attempts - 1 and self.has_live_priority_waiter():
+                                preempted = True
+                                break
+                            if resp.text:
+                                pieces.append(resp.text)
+                    finally:
+                        _clear_mlx_cache()
+                        if task == "reflection":
+                            gc.collect()
+                        self.state = "idle"
+            if not preempted:
+                return strip_think_tags("".join(pieces)), self.llm_name, prompt_tokens
+
+        return "", self.llm_name, 0
 
     def stream_tokens(
         self,
@@ -360,7 +478,7 @@ class ModelHub:
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
 
-        with self.gpu_lock:
+        with self.live_priority(), self.gpu_lock:
             self.state = "live"
             model, tokenizer = self.ensure_llm(model_name)
             budgeted, prompt_tokens = trim_messages_to_token_budget(
@@ -589,10 +707,88 @@ def split_and_classify_utterance(
             "end": round(cur_t + dur, 2),
             "text": sp,
             "lang": seg_lang,
+            "boundaryKind": "char_proportional_estimate",
             "uncertain": uncertain,
             "scorable": scorable,
         })
         cur_t += dur
+    return out
+
+
+def _carve_hybrid_intervals(
+    text: str,
+    total_dur_sec: float,
+    target_lang: str,
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """
+    Preserve known Chinese replacement / disputed intervals inside space-free transcripts
+    without re-guessing them via character heuristics, while still classifying surrounding target-language spans.
+    """
+    n_chars = max(1, len(text))
+    locked: list[tuple[int, int, dict[str, Any]]] = []
+    search_from = 0
+    for it in items:
+        c0 = it.get("charStart")
+        c1 = it.get("charEnd")
+        needle = it.get("chosen") or it.get("ja") or ""
+        if isinstance(c0, int) and isinstance(c1, int) and 0 <= c0 < c1 <= len(text):
+            pass
+        elif needle:
+            idx = text.find(needle, search_from)
+            if idx == -1:
+                idx = text.find(needle)
+            if idx == -1:
+                continue
+            c0, c1 = idx, idx + len(needle)
+        else:
+            continue
+        if locked and c0 < locked[-1][1]:
+            continue
+        search_from = c1
+        locked.append((c0, c1, it))
+
+    if not locked:
+        return split_and_classify_utterance(text, total_dur_sec, target_lang, start_offset=0.0)
+
+    out: list[dict[str, Any]] = []
+    cursor = 0
+    for c0, c1, meta in locked:
+        if c0 > cursor:
+            prefix = text[cursor:c0]
+            if prefix.strip():
+                t_s = total_dur_sec * (cursor / n_chars)
+                t_d = total_dur_sec * ((c0 - cursor) / n_chars)
+                out.extend(split_and_classify_utterance(prefix, t_d, target_lang, start_offset=t_s))
+        span_str = text[c0:c1]
+        a_s = meta.get("approxStartSec")
+        a_e = meta.get("approxEndSec")
+        if a_s is None or a_e is None:
+            a_s = round(total_dur_sec * (c0 / n_chars), 2)
+            a_e = round(total_dur_sec * (c1 / n_chars), 2)
+        is_uncertain = bool(meta.get("uncertain", not bool(meta.get("chosen"))))
+        out.append({
+            "start": round(float(a_s), 2),
+            "end": round(float(a_e), 2),
+            "charStart": c0,
+            "charEnd": c1,
+            "text": span_str,
+            "lang": "uncertain" if is_uncertain else "zh",
+            "source": meta.get("source") or ("disputed_code_switch" if is_uncertain else "hybrid_replaced"),
+            "boundaryKind": "ctc_approx_window",
+            "jaCandidate": meta.get("ja") or "",
+            "zhCandidate": meta.get("chosen") or meta.get("qwenZh") or meta.get("svZh") or "",
+            "uncertain": is_uncertain,
+            "scorable": False,
+        })
+        cursor = c1
+
+    if cursor < len(text):
+        suffix = text[cursor:]
+        if suffix.strip():
+            t_s = total_dur_sec * (cursor / n_chars)
+            t_d = total_dur_sec * ((len(text) - cursor) / n_chars)
+            out.extend(split_and_classify_utterance(suffix, t_d, target_lang, start_offset=t_s))
     return out
 
 
@@ -672,6 +868,7 @@ def health() -> dict[str, Any]:
     if w_mem:
         mem["asrWorkerRssMb"] = w_mem.get("rssMb", 0.0)
         mem["asrWorkerMetalActiveMb"] = w_mem.get("metalActiveMb", 0.0)
+    ready_ok, ready_reason = check_hybrid_readiness()
     return {
         "running": True,
         "device": str(mx.default_device()),
@@ -679,12 +876,21 @@ def health() -> dict[str, Any]:
         "llmModel": hub.llm_name or DEFAULT_LLM_MODEL,
         "whisperModel": hub.whisper_name,
         "asrBackend": hub.last_asr_backend,
+        "asrFallbackReason": hub.last_asr_fallback_reason or ("" if ready_ok else ready_reason),
         "hybridAsrAvailable": is_hybrid_available(),
         "ttsEngine": tts_engine.status_name(),
         "acousticEngine": "praat-parselmouth",
         "maxContextTokens": MAX_CONTEXT_TOKENS,
         "memoryMb": mem,
     }
+
+
+@app.get("/asr/live-turn/{turn_id}")
+def api_get_live_turn_asr(turn_id: str):
+    cached = hub.get_live_turn_asr(turn_id)
+    if cached is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": f"live turn ASR not found: {turn_id}"})
+    return cached
 
 
 class ASRRequest(BaseModel):
@@ -829,6 +1035,7 @@ async def ws_local_live(ws: WebSocket):
         client_t0_ms: float | None = None,
         client_t1_ms: float | None = None,
         mode_name: str = "ptt",
+        client_turn_seq: int | None = None,
     ) -> None:
         nonlocal conv_history
         conv_history.append({"role": "user", "content": user_text})
@@ -892,6 +1099,7 @@ async def ws_local_live(ws: WebSocket):
                 await send_json({
                     "type": "audio_delta",
                     "turnId": turn_id,
+                    "clientTurnSeq": client_turn_seq,
                     "data": base64.b64encode(chunk_bytes).decode("ascii"),
                     "sampleRate": sr,
                     "ttsBackend": backend,
@@ -940,7 +1148,7 @@ async def ws_local_live(ws: WebSocket):
                 "memoryMb": _memory_snapshot(),
             }
             await send_json(metrics)
-            await send_json({"type": "turn_complete", "turnId": turn_id})
+            await send_json({"type": "turn_complete", "turnId": turn_id, "clientTurnSeq": client_turn_seq})
 
     try:
         while True:
@@ -983,22 +1191,56 @@ async def ws_local_live(ws: WebSocket):
                 t1_srv = time.perf_counter()
                 client_t0 = msg.get("t0Ms")
                 client_t1 = msg.get("t1Ms")
+                client_turn_seq = msg.get("clientTurnSeq")
                 mode_name = msg.get("mode") or "ptt"
                 wav_bytes = pcm16_bytes_to_wav_bytes(bytes(audio_buf), 16000)
                 audio_buf.clear()
                 await cancel_active_turn(notify=False)
 
-                asr = await asyncio.to_thread(hub.transcribe_pcm16_or_wav, wav_bytes, lang, whisper_model)
+                turn_seq += 1
+                this_turn_id = f"{session_id}_t{turn_seq}"
+                with hub.live_priority():
+                    asr = await asyncio.to_thread(hub.transcribe_pcm16_or_wav, wav_bytes, lang, whisper_model)
                 t2_srv = time.perf_counter()
+                hub.remember_live_turn_asr(this_turn_id, asr)
                 heard = (asr.get("verbatimTranscript") or "").strip()
                 if not heard:
+                    await send_json({
+                        "type": "user_transcript",
+                        "turnId": this_turn_id,
+                        "clientTurnSeq": client_turn_seq,
+                        "text": "",
+                        "empty": True,
+                        "delta": False,
+                    })
+                    await send_json({
+                        "type": "turn_complete",
+                        "turnId": this_turn_id,
+                        "clientTurnSeq": client_turn_seq,
+                        "empty": True,
+                    })
                     continue
-                await send_json({"type": "user_transcript", "text": heard, "delta": False})
-                turn_seq += 1
-                active_turn_id = f"{session_id}_t{turn_seq}"
+                active_turn_id = this_turn_id
+                await send_json({
+                    "type": "user_transcript",
+                    "turnId": active_turn_id,
+                    "clientTurnSeq": client_turn_seq,
+                    "text": heard,
+                    "delta": False,
+                })
                 active_cancel = threading.Event()
                 active_task = asyncio.create_task(
-                    run_spoken_reply(active_turn_id, heard, active_cancel, t1_srv, t2_srv, client_t0, client_t1, mode_name)
+                    run_spoken_reply(
+                        active_turn_id,
+                        heard,
+                        active_cancel,
+                        t1_srv,
+                        t2_srv,
+                        client_t0,
+                        client_t1,
+                        mode_name,
+                        client_turn_seq,
+                    )
                 )
 
             elif mtype == "text":

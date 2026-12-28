@@ -29,3 +29,4 @@ vocab.json
 reflections.json
 profile.json
 local-engine/human_corpus/
+audit-*.zip

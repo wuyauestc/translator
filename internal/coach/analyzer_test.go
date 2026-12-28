@@ -3,6 +3,7 @@ package coach
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -92,4 +93,104 @@ func TestFreeDemoCodeSwitchCoach(t *testing.T) {
 	if res.EngineUsed != "free-demo" || !strings.Contains(res.NaturalRewrite, "ラーメン屋") {
 		t.Fatalf("unexpected free demo result: %+v", res)
 	}
+}
+
+func TestPhase261_LiveTurnIDReusesServerASRAndRejectsSpoofedClientTranscript(t *testing.T) {
+	asrPostCalls := 0
+	liveCacheGetCalls := 0
+	acousticCalls := 0
+
+	srv := http.NewServeMux()
+	srv.HandleFunc("/asr", func(w http.ResponseWriter, r *http.Request) {
+		asrPostCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"verbatimTranscript":"SHOULD_NOT_BE_CALLED","detectedLang":"ja"}`))
+	})
+	srv.HandleFunc("/asr/live-turn/lt_test_42", func(w http.ResponseWriter, r *http.Request) {
+		liveCacheGetCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"ok": true,
+			"verbatimTranscript": "最近仕事が忙しくて、ずっと早起しています。",
+			"detectedLang": "ja",
+			"asrBackend": "hybrid-phase26:ja_dual_ctc_qwen_consensus",
+			"hasChineseBridge": true,
+			"segments": [
+				{"start":0.0,"end":1.2,"charStart":0,"charEnd":13,"text":"最近仕事が忙しくて、ずっと","lang":"ja","source":"sensevoice_ja_ctc","boundaryKind":"ctc_approx_window","uncertain":false,"scorable":true},
+				{"start":1.2,"end":1.8,"charStart":13,"charEnd":15,"text":"早起","lang":"zh","source":"strict_consensus_zh","boundaryKind":"ctc_approx_window","jaCandidate":"雑チ","zhCandidate":"早起","uncertain":false,"scorable":false},
+				{"start":1.8,"end":2.5,"charStart":15,"charEnd":21,"text":"しています。","lang":"ja","source":"sensevoice_ja_ctc","boundaryKind":"ctc_approx_window","uncertain":false,"scorable":true}
+			]
+		}`))
+	})
+	srv.HandleFunc("/acoustic/analyze", func(w http.ResponseWriter, r *http.Request) {
+		acousticCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"report":{"available":true,"verdict":"insufficient_evidence","evidenceLevel":"L3","quality":{"ok":true,"voicedRatio":0.72}}}`))
+	})
+	srv.HandleFunc("/chat/json", func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyStr := string(bodyBytes)
+		if strings.Contains(bodyStr, "SPOOFED_BROWSER_TEXT") {
+			t.Fatalf("security violation: spoofed client transcript leaked into LLM prompt: %s", bodyStr)
+		}
+		if !strings.Contains(bodyStr, "最近仕事が忙しくて、ずっと早起しています。") {
+			t.Fatalf("expected server-cached ASR transcript in LLM prompt, got: %s", bodyStr)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"model":"Qwen3-4B","text":"{\"intendedMeaning\":\"最近工作很忙，一直在早起。\",\"naturalRewrite\":\"最近仕事が忙しくて、ずっと早起きしています。\",\"naturalRewriteZh\":\"最近工作很忙，一直早起。\",\"codeSwitchFixes\":[{\"chinese\":\"早起\",\"target\":\"早起き (はやおき)\",\"reading\":\"hayao-ki\",\"explanation\":\"日语名词/动词用早起き\"}],\"pronunciationSummary\":\"语调平稳。\",\"pronunciationIssues\":[{\"word\":\"早起\",\"heardAs\":\"zaoqi\",\"standard\":\"はやおき\",\"issueType\":\"混说\",\"tip\":\"中文片段不应计入发音诊断\"}],\"aiReply\":\"大変ですね。朝は何時に起きていますか？\",\"aiReplyZh\":\"真辛苦，早上几点起？\"}"}`))
+	})
+
+	ts := httpServerForTest(t, srv)
+	an := NewAnalyzer(nil)
+	cfg := config.DefaultSettings()
+	cfg.Engine = "local"
+	cfg.OfflineStrict = true
+	cfg.Local.BaseURL = ts
+
+	res, err := an.AnalyzeTurn(context.Background(), TurnRequest{
+		AudioBase64: "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=",
+		AudioMime:   "audio/wav",
+		CoachOnly:   true,
+		LiveTurnID:  "lt_test_42",
+		Transcript:  "SPOOFED_BROWSER_TEXT",
+		TargetLang:  "ja",
+	}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asrPostCalls != 0 {
+		t.Fatalf("expected 0 duplicate /asr POST calls when liveTurnId cache hits, got %d", asrPostCalls)
+	}
+	if liveCacheGetCalls != 1 {
+		t.Fatalf("expected 1 /asr/live-turn GET call, got %d", liveCacheGetCalls)
+	}
+	if acousticCalls != 1 {
+		t.Fatalf("expected Praat /acoustic/analyze to still run once on raw audio, got %d", acousticCalls)
+	}
+	if res.VerbatimTranscript != "最近仕事が忙しくて、ずっと早起しています。" {
+		t.Fatalf("unexpected verbatim transcript: %q", res.VerbatimTranscript)
+	}
+	if len(res.LanguageSegments) != 3 {
+		t.Fatalf("expected 3 preserved language segments, got %+v", res.LanguageSegments)
+	}
+	for _, seg := range res.LanguageSegments {
+		if seg.Text == "早起" && seg.Scorable {
+			t.Fatalf("Chinese replaced segment MUST have Scorable=false, got %+v", seg)
+		}
+	}
+	if len(res.PronunciationIssues) != 0 {
+		t.Fatalf("expected pronunciation critique on non-scorable Chinese segment '早起' to be stripped, got %+v", res.PronunciationIssues)
+	}
+}
+
+func httpServerForTest(t *testing.T, h http.Handler) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &http.Server{Handler: h}
+	go func() { _ = s.Serve(ln) }()
+	t.Cleanup(func() { _ = s.Close() })
+	return "http://" + ln.Addr().String()
 }

@@ -17,17 +17,18 @@ import (
 )
 
 type LocalStatus struct {
-	Running        bool           `json:"running"`
-	BaseURL        string         `json:"baseUrl"`
-	Device         string         `json:"device,omitempty"`
-	State          string         `json:"state,omitempty"`
-	LLMModel       string         `json:"llmModel,omitempty"`
-	WhisperModel   string         `json:"whisperModel,omitempty"`
-	ASRBackend     string         `json:"asrBackend,omitempty"`
-	TTSEngine      string         `json:"ttsEngine,omitempty"`
-	AcousticEngine string         `json:"acousticEngine,omitempty"`
-	MemoryMB       map[string]any `json:"memoryMb,omitempty"`
-	Error          string         `json:"error,omitempty"`
+	Running           bool           `json:"running"`
+	BaseURL           string         `json:"baseUrl"`
+	Device            string         `json:"device,omitempty"`
+	State             string         `json:"state,omitempty"`
+	LLMModel          string         `json:"llmModel,omitempty"`
+	WhisperModel      string         `json:"whisperModel,omitempty"`
+	ASRBackend        string         `json:"asrBackend,omitempty"`
+	ASRFallbackReason string         `json:"asrFallbackReason,omitempty"`
+	TTSEngine         string         `json:"ttsEngine,omitempty"`
+	AcousticEngine    string         `json:"acousticEngine,omitempty"`
+	MemoryMB          map[string]any `json:"memoryMb,omitempty"`
+	Error             string         `json:"error,omitempty"`
 }
 
 type AcousticAnalyzeRequest struct {
@@ -42,19 +43,29 @@ type AcousticAnalyzeRequest struct {
 	DrillCategory   string `json:"drillCategory,omitempty"`
 }
 
-type localASRSegment struct {
-	Start     float64 `json:"start"`
-	End       float64 `json:"end"`
-	Text      string  `json:"text"`
-	Lang      string  `json:"lang"`
-	Uncertain bool    `json:"uncertain"`
+type ASRSegment struct {
+	Start        float64 `json:"start"`
+	End          float64 `json:"end"`
+	CharStart    int     `json:"charStart,omitempty"`
+	CharEnd      int     `json:"charEnd,omitempty"`
+	Text         string  `json:"text"`
+	Lang         string  `json:"lang"`
+	Source       string  `json:"source,omitempty"`
+	BoundaryKind string  `json:"boundaryKind,omitempty"`
+	JaCandidate  string  `json:"jaCandidate,omitempty"`
+	ZhCandidate  string  `json:"zhCandidate,omitempty"`
+	Uncertain    bool    `json:"uncertain"`
+	Scorable     bool    `json:"scorable"`
 }
+
+type localASRSegment = ASRSegment
 
 type localASRResponse struct {
 	OK                 bool              `json:"ok"`
 	VerbatimTranscript string            `json:"verbatimTranscript"`
 	DetectedLang       string            `json:"detectedLang"`
 	ASRBackend         string            `json:"asrBackend,omitempty"`
+	ASRFallbackReason  string            `json:"asrFallbackReason,omitempty"`
 	HasChineseBridge   bool              `json:"hasChineseBridge"`
 	Segments           []localASRSegment `json:"segments"`
 	LatencyMs          int64             `json:"latencyMs"`
@@ -240,26 +251,38 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 	if err != nil {
 		return TurnResponse{}, err
 	}
-	verbatim := strings.TrimSpace(req.Transcript)
+	verbatim := ""
+	if !hasAudio {
+		// Pure text turn (no audio): use user-typed text
+		verbatim = strings.TrimSpace(req.Transcript)
+	}
 	var asrSegs []localASRSegment
 	var acoustic *AcousticReport
 
 	if hasAudio {
-		// 1. Run local MLX-Whisper ASR preserving code-switching & segment boundaries
+		// 1. Obtain authoritative server-side ASR (NEVER trust arbitrary browser-supplied transcript strings as audio evidence!).
+		//    In Local Live mode (`CoachOnly && LiveTurnID != ""`), reuse the exact single ASR result cached by /ws/live
+		//    under that server-generated turnId so each Live turn runs ASR ONLY ONCE!
 		var asrResp localASRResponse
-		if err := a.doLocalJSON(ctx, http.MethodPost, base+"/asr", map[string]any{
-			"audioBase64":  stripDataURLPrefix(req.AudioBase64),
-			"targetLang":   req.TargetLang,
-			"whisperModel": cfg.Local.WhisperModel,
-		}, 45*time.Second, &asrResp); err != nil {
-			return TurnResponse{}, fmt.Errorf("本地离线语音识别失败（请确认已启动 local-engine）：%w", err)
+		reusedLiveASR := false
+		if req.CoachOnly && strings.TrimSpace(req.LiveTurnID) != "" {
+			if err := a.doLocalJSON(ctx, http.MethodGet, base+"/asr/live-turn/"+url.PathEscape(strings.TrimSpace(req.LiveTurnID)), nil, 5*time.Second, &asrResp); err == nil && asrResp.OK {
+				reusedLiveASR = true
+			}
 		}
-		if strings.TrimSpace(asrResp.VerbatimTranscript) != "" {
-			verbatim = strings.TrimSpace(asrResp.VerbatimTranscript)
+		if !reusedLiveASR {
+			if err := a.doLocalJSON(ctx, http.MethodPost, base+"/asr", map[string]any{
+				"audioBase64":  stripDataURLPrefix(req.AudioBase64),
+				"targetLang":   req.TargetLang,
+				"whisperModel": cfg.Local.WhisperModel,
+			}, 45*time.Second, &asrResp); err != nil {
+				return TurnResponse{}, fmt.Errorf("本地离线语音识别失败（请确认已启动 local-engine）：%w", err)
+			}
 		}
+		verbatim = strings.TrimSpace(asrResp.VerbatimTranscript)
 		asrSegs = asrResp.Segments
 
-		// 2. Run real objective Praat acoustic measurement (F0 semitone contour, duration, SNR/clipping)
+		// 2. Run real objective Praat acoustic measurement on the independent unboosted measurement WAV (CPU F0/duration/SNR)
 		if rep, err := a.AnalyzeAcoustic(ctx, AcousticAnalyzeRequest{
 			UserAudioBase64: req.AudioBase64,
 			Lang:            req.TargetLang,
@@ -283,11 +306,22 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 	evidenceBuf.WriteString(fmt.Sprintf("- Verbatim ASR transcript (preserve any mixed Chinese): %q\n", verbatim))
 	if len(asrSegs) > 0 {
 		for _, s := range asrSegs {
-			flag := ""
-			if s.Uncertain {
-				flag = " [UNCERTAIN - SKIP PRONUNCIATION CRITIQUE]"
+			var flags []string
+			if !s.Scorable || s.Uncertain || s.Lang == "zh" || s.Lang == "uncertain" || s.Lang == "mixed" {
+				flags = append(flags, "NON-SCORABLE (code-switch or uncertain — DO NOT critique pronunciation here; only help with phrasing/vocabulary)")
+			} else {
+				flags = append(flags, "scorable_target_lang")
 			}
-			evidenceBuf.WriteString(fmt.Sprintf("  * %.2f-%.2fs [%s]: %q%s\n", s.Start, s.End, s.Lang, s.Text, flag))
+			if s.Source != "" {
+				flags = append(flags, "src="+s.Source)
+			}
+			if s.BoundaryKind != "" {
+				flags = append(flags, "window="+s.BoundaryKind+"(approx_not_phoneme_aligned)")
+			}
+			if s.ZhCandidate != "" && s.ZhCandidate != s.Text {
+				flags = append(flags, fmt.Sprintf("zhProbe=%q", s.ZhCandidate))
+			}
+			evidenceBuf.WriteString(fmt.Sprintf("  * %.2f-%.2fs [%s]: %q [%s]\n", s.Start, s.End, s.Lang, s.Text, strings.Join(flags, ", ")))
 		}
 	}
 	if acoustic != nil && acoustic.Available {
@@ -315,6 +349,34 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 	}
 	out.EngineUsed = engine
 	out.Acoustic = acoustic
+	out.LanguageSegments = asrSegs
+	// P0-3: Programmatically enforce non-scorable / uncertain segment boundaries in Go!
+	// Any pronunciation critique targeting a Chinese or uncertain code-switch region (and absent from scorable target spans) is stripped.
+	if len(asrSegs) > 0 && len(out.PronunciationIssues) > 0 {
+		filtered := make([]PronunciationIssue, 0, len(out.PronunciationIssues))
+		for _, iss := range out.PronunciationIssues {
+			w := strings.TrimSpace(iss.Word)
+			if w == "" {
+				continue
+			}
+			inScorable := false
+			inNonScorable := false
+			for _, seg := range asrSegs {
+				if strings.Contains(seg.Text, w) || (seg.JaCandidate != "" && strings.Contains(seg.JaCandidate, w)) || (seg.ZhCandidate != "" && strings.Contains(seg.ZhCandidate, w)) {
+					if seg.Scorable && !seg.Uncertain && seg.Lang != "zh" && seg.Lang != "uncertain" && seg.Lang != "mixed" {
+						inScorable = true
+					} else {
+						inNonScorable = true
+					}
+				}
+			}
+			if inNonScorable && !inScorable {
+				continue
+			}
+			filtered = append(filtered, iss)
+		}
+		out.PronunciationIssues = filtered
+	}
 	// Claim-level evidence binding (Phase 2.5.1 P0-3):
 	// Local Qwen3 is a TEXT-ONLY LLM — it NEVER heard raw phoneme formants!
 	// Any PronunciationIssues it proposes are at most L1 ASR-transcript hypotheses and MUST NEVER be recorded as L2/L3 weaknesses!

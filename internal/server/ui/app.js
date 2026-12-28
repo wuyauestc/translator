@@ -1183,6 +1183,41 @@
     liveCancelledTurnIds.clear();
     liveActiveTurnId = '';
     const scopeTurnId = (tid) => tid ? `${mySessionSeq}:${tid}` : '';
+    let sessionProvider = isOffline ? 'local' : '';
+    let speechTurnSeq = 0;
+    let activeCallSeq = 0;
+    let activeTrackBSeq = 0;
+    const pendingLocalCoach = new Map();
+
+    const syncLocalCoachSlot = (seq, patch) => {
+      if (!seq) return;
+      const cur = pendingLocalCoach.get(seq) || {
+        wav: null,
+        audioUrl: '',
+        bubble: null,
+        turnId: '',
+        transcript: '',
+        empty: false,
+        replyStarted: false,
+        fired: false
+      };
+      Object.assign(cur, patch);
+      pendingLocalCoach.set(seq, cur);
+      if (!cur.fired && cur.wav && (cur.empty || (cur.turnId && cur.replyStarted))) {
+        cur.fired = true;
+        pendingLocalCoach.delete(seq);
+        if (cur.empty) {
+          if (cur.bubble && cur.bubble._placeholder) {
+            cur.bubble.text = '🎙 [未检测到清晰人声，可点下方回放检查麦克风]';
+            cur.bubble._placeholder = false;
+            renderMessages();
+          }
+          return;
+        }
+        runTrackBCoach(cur.wav, cur.transcript, cur.bubble, cur.audioUrl, cur.turnId);
+      }
+    };
+
     const ws = new WebSocket(`${wsProto}//${location.host}/ws/live?${qs.toString()}`);
     liveWS = ws;
     liveUserTextAcc = '';
@@ -1211,6 +1246,7 @@
           return;
         }
         isLiveConnected = true;
+        sessionProvider = msg.provider || sessionProvider;
         $('btn-voice-main').classList.add('live-on');
         $('orb-icon').textContent = '📞';
         updateModeBanner();
@@ -1253,7 +1289,12 @@
 
               if (ws.readyState === WebSocket.OPEN) {
                 if (gateOpen) {
-                  // Fresh speech turn onset: cleanly roll over previous turn pointers
+                  // Fresh speech turn onset: assign a shared monotonic turn seq for Call track + Track B!
+                  if (!liveSpeechActive && !liveSentSpeechInTurn) {
+                    const nextSeq = ++speechTurnSeq;
+                    activeCallSeq = nextSeq;
+                    activeTrackBSeq = nextSeq;
+                  }
                   if (!liveSpeechActive) {
                     if (liveTurnHasAiReply || liveTurnUserFinalized) {
                       liveUserBubbleEl = null;
@@ -1296,11 +1337,15 @@
                     liveT7Ms = 0;
                     liveCurrentTurnMode = pttRequired ? 'ptt' : 'handsfree';
                     liveAwaitingFirstAudio = true;
+                    const callSeqToSend = activeCallSeq || (++speechTurnSeq);
+                    if (!activeTrackBSeq) activeTrackBSeq = callSeqToSend;
+                    activeCallSeq = 0;
                     ws.send(JSON.stringify({
                       type: 'end_turn',
                       t0Ms: Number(liveT0Ms.toFixed(1)),
                       t1Ms: Number(liveT1Ms.toFixed(1)),
-                      mode: liveCurrentTurnMode
+                      mode: liveCurrentTurnMode,
+                      clientTurnSeq: callSeqToSend
                     }));
                     liveSentSpeechInTurn = false;
                     liveTailSentFrames = 0;
@@ -1330,6 +1375,8 @@
                 if (liveSilenceFrames >= finalizeFrames) {
                   const activeFrames = liveSpeechFrames;
                   const chunks = liveVoiceChunks;
+                  const finSeq = activeTrackBSeq;
+                  activeTrackBSeq = 0;
                   liveVoiceChunks = [];
                   liveSpeechActive = false;
                   liveSpeechFrames = 0;
@@ -1352,7 +1399,12 @@
                       }
                       liveUserBubbleEl.audioUrl = audioUrl;
                       renderMessages(true);
-                      runTrackBCoach(wav, liveUserTextAcc, liveUserBubbleEl, audioUrl);
+                      if (sessionProvider === 'local' && finSeq > 0) {
+                        // P0-2: Defer local sidecar coaching until /ws/live completes single ASR & starts spoken audio!
+                        syncLocalCoachSlot(finSeq, { wav, audioUrl, bubble: liveUserBubbleEl });
+                      } else {
+                        runTrackBCoach(wav, liveUserTextAcc, liveUserBubbleEl, audioUrl, '');
+                      }
                     }
                   } else if (liveUserBubbleEl && liveUserBubbleEl._placeholder) {
                     // Remove tiny accidental noise tap bubble
@@ -1387,6 +1439,9 @@
         if (firstPacket) {
           liveT7Ms = Number((liveT6Ms + (playMeta?.outputDelayMs || 0)).toFixed(1));
         }
+        if (firstPacket && sessionProvider === 'local' && msg.clientTurnSeq) {
+          syncLocalCoachSlot(msg.clientTurnSeq, { turnId: msg.turnId || '', replyStarted: true });
+        }
       } else if (msg.type === 'metrics') {
         const stid = scopeTurnId(msg.turnId);
         if (stid && liveCancelledTurnIds.has(stid)) return;
@@ -1416,10 +1471,18 @@
           remainingSources: livePlayer.activeSourceCount()
         });
       } else if (msg.type === 'user_transcript') {
+        if (msg.empty) {
+          if (sessionProvider === 'local' && msg.clientTurnSeq) {
+            syncLocalCoachSlot(msg.clientTurnSeq, { turnId: msg.turnId || '', empty: true, replyStarted: true });
+          }
+          return;
+        }
         liveUserTextAcc = msg.delta ? (liveUserTextAcc + msg.text) : msg.text;
         const clean = liveUserTextAcc.trim();
+        const boundSlot = (sessionProvider === 'local' && msg.clientTurnSeq) ? pendingLocalCoach.get(msg.clientTurnSeq) : null;
+        const targetBubble = boundSlot?.bubble || liveUserBubbleEl;
         if (clean) {
-          if (!liveUserBubbleEl) {
+          if (!targetBubble) {
             liveUserBubbleEl = { id: `lu_${Date.now()}`, role: 'user', text: clean };
             const aiIdx = liveAiBubbleEl ? history.indexOf(liveAiBubbleEl) : -1;
             if (aiIdx !== -1) {
@@ -1428,10 +1491,17 @@
               history.push(liveUserBubbleEl);
             }
           } else {
-            liveUserBubbleEl.text = clean;
-            liveUserBubbleEl._placeholder = false;
+            targetBubble.text = clean;
+            targetBubble._placeholder = false;
           }
           renderMessages(true);
+        }
+        if (sessionProvider === 'local' && msg.clientTurnSeq) {
+          syncLocalCoachSlot(msg.clientTurnSeq, {
+            turnId: msg.turnId || '',
+            transcript: clean,
+            bubble: targetBubble || liveUserBubbleEl
+          });
         }
         $('live-interim').hidden = false;
         $('live-interim').textContent = `你：${clean}`;
@@ -1452,6 +1522,13 @@
         }
         renderMessages();
       } else if (msg.type === 'turn_complete') {
+        if (sessionProvider === 'local' && msg.clientTurnSeq) {
+          syncLocalCoachSlot(msg.clientTurnSeq, {
+            turnId: msg.turnId || '',
+            empty: Boolean(msg.empty),
+            replyStarted: true
+          });
+        }
         const completedAi = liveAiBubbleEl;
         liveAiBubbleEl = null;
         liveAiTextAcc = '';
@@ -1477,7 +1554,7 @@
     };
   }
 
-  async function runTrackBCoach(wav, transcriptHint, targetUserMsg, existingAudioUrl) {
+  async function runTrackBCoach(wav, transcriptHint, targetUserMsg, existingAudioUrl, liveTurnId = '') {
     const audioUrl = existingAudioUrl || URL.createObjectURL(wav.blob);
     const panel = $('coach-panel');
     if (panel) {
@@ -1495,6 +1572,7 @@
           audioBase64: wav.base64,
           audioMime: 'audio/wav',
           transcript: transcriptHint || '',
+          liveTurnId: liveTurnId || '',
           targetLang: settings.targetLang,
           level: settings.level,
           feedbackStyle: settings.feedbackStyle || 'sage',

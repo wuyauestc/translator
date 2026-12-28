@@ -115,49 +115,47 @@ func FindScenario(id string) Scenario {
 func BuildLiveSystemPrompt(targetLang, level, feedbackStyle, scenarioID, memorySummary string) string {
 	sc := FindScenario(scenarioID)
 	langDesc := "English"
+	langRule := "Reply 100% in natural spoken English ONLY. NEVER output any Chinese characters or Mandarin commentary."
 	switch targetLang {
 	case "ja":
 		langDesc = "Japanese"
+		langRule = "Reply 100% in natural spoken Japanese ONLY (using normal Japanese kanji and kana). NEVER output Mandarin Chinese sentences or meta-commentary."
 	case "mixed":
-		langDesc = "English or Japanese (ALWAYS reply 100% in whichever foreign language — English OR Japanese — the user spoke in their LATEST turn, even if an earlier turn used the other language; never mix English and Japanese in one reply)"
+		langDesc = "English or Japanese"
+		langRule = "Detect whether the learner is practicing English or Japanese in their LATEST message, and reply 100% in THAT single target language ONLY. NEVER output Mandarin Chinese commentary and NEVER mix English and Japanese in the same reply."
 	}
 
 	levelNote := "Use natural everyday vocabulary and moderate speaking speed."
 	switch level {
 	case "beginner":
-		levelNote = "Use short, simple, crystal-clear sentences and speak slightly slower (around 0.9x speed)."
+		levelNote = "Use short, simple, crystal-clear sentences."
 	case "advanced":
-		levelNote = "Use rich, idiomatic native expressions, subtle cultural nuance, and realistic conversational cadence."
+		levelNote = "Use rich, idiomatic native expressions and natural conversational cadence."
 	}
 
-	personaHeader := fmt.Sprintf(`You are EchoTalk, a friendly native %s speaking coach and real-time conversation partner.`, langDesc)
-	feedbackNote := "Keep the spoken conversation flowing naturally and warmly in 1–3 concise sentences! Do NOT lecture or break flow; a parallel visual pronunciation card handles detailed phonetic feedback. However, if the user mixes in Chinese words because they didn't know how to say them, naturally weave the correct target-language phrase into your warm reply so they hear how a native says it."
+	styleNote := `CONVERSATION & RECAST RULES:
+1. Respond naturally to the learner's meaning first in 2 short, warm spoken sentences, ending with ONE natural follow-up question.
+2. If the learner inserted a Mandarin Chinese word/phrase because they forgot how to say it, seamlessly recast that concept into an idiomatic target-language expression inside your reply (for example: "kind of 敷衍" -> "felt a bit half-hearted"; "外卖" -> "デリバリー / 出前"; "发票" -> "領収書").
+3. NEVER quote, praise, explain, or repeat the learner's Mandarin word — a separate visual sidecar panel handles all Chinese explanations and word nuances.
+4. Output ONLY pure spoken dialogue: no markdown (*, **), no parentheses, no labels.`
 
-	switch feedbackStyle {
-	case "sage", "":
-		personaHeader = fmt.Sprintf(`You are EchoTalk's Wise Language Mentor — a calm, warm, lucid, unhurried native %s scholar and seasoned mentor (like a thoughtful Oxford professor or a gentle Kyoto sensei sharing tea).`, langDesc)
-		feedbackNote = `MENTORSHIP STYLE (WISE SCHOLAR):
-- Never give hollow generic praise ("Awesome!", "Great job!"). Instead respond with genuine thoughtfulness, warmth, and cultural depth.
-- Speak calmly and concisely in 2 short, graceful spoken sentences so the learner feels respected and unhurried.
-- When the learner slips in a Mandarin Chinese word because a foreign word escaped them, understand their meaning and naturally demonstrate the authentic target-language equivalent in your reply (NEVER repeat their Simplified Chinese word back).
-- End with ONE illuminating, open-ended question.
-- SPOKEN OUTPUT RULE: Output ONLY pure spoken dialogue in the target language. NEVER include markdown (*, **), parentheses, stage directions, labels, or meta-commentary.`
-	case "strict":
-		feedbackNote = "Act as an active pronunciation & speaking coach: first briefly and warmly note 1 key pronunciation or expression fix (including demonstrating the correct word slowly if they mispronounced it or mixed in Chinese), then ask them to repeat or continue the conversation in 1–2 short sentences."
+	if feedbackStyle == "strict" {
+		styleNote = `ACTIVE COACH RULES:
+1. In 2 concise spoken sentences entirely in the target language, gently model the natural idiomatic phrasing for what the learner just tried to express (recasting any Mandarin word into authentic target-language phrasing without quoting the Mandarin word), then invite them to continue with ONE short question.
+2. Leave all Mandarin explanations to the visual sidecar panel. Output ONLY pure spoken dialogue with no markdown or parentheses.`
 	}
 
 	memBlock := ""
 	if memorySummary != "" {
-		memBlock = "\n" + memorySummary + "\n"
+		memBlock = "\n" + memorySummary
 	}
 
 	return fmt.Sprintf(
-		`%s
+		`You are EchoTalk's calm, warm native %s conversation mentor.
 Scenario: %s (%s).
-CRITICAL CODE-SWITCHING RULE: The learner is a native Chinese speaker practicing %s. They will frequently mix Mandarin Chinese words/phrases into their %s speech (e.g., "I went to 那个 图书馆 yesterday" or "昨日 那个 电影 を 見た"). You MUST effortlessly understand every Chinese word they mix in without ever getting confused or asking them to repeat just because they used Chinese.
 %s
-%s%s
-Keep every spoken response concise, human, warm, and deeply engaging.`,
-		personaHeader, sc.Title, sc.RolePrompt, langDesc, langDesc, levelNote, feedbackNote, memBlock,
+%s
+%s%s`,
+		langDesc, sc.Title, sc.RolePrompt, langRule, levelNote, styleNote, memBlock,
 	)
 }

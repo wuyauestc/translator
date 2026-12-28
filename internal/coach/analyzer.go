@@ -31,7 +31,8 @@ type TurnRequest struct {
 	Level         string        `json:"level"`
 	FeedbackStyle string        `json:"feedbackStyle"` // sage | sidecar | strict
 	ScenarioID    string        `json:"scenarioId"`
-	CoachOnly     bool          `json:"coachOnly"` // true when running as Track B alongside Live WS
+	CoachOnly     bool          `json:"coachOnly"`            // true when running as Track B alongside Live WS
+	LiveTurnID    string        `json:"liveTurnId,omitempty"` // Server-issued local /ws/live turnId to reuse single ASR safely
 	MentorMemory  string        `json:"mentorMemory,omitempty"`
 	History       []HistoryTurn `json:"history"`
 }
@@ -151,6 +152,7 @@ type TurnResponse struct {
 	IntonationScore      int                  `json:"intonationScore"`
 	PronunciationSummary string               `json:"pronunciationSummary"`
 	PronunciationIssues  []PronunciationIssue `json:"pronunciationIssues"`
+	LanguageSegments     []ASRSegment         `json:"languageSegments,omitempty"`
 	Acoustic             *AcousticReport      `json:"acoustic,omitempty"`
 	AIReply              string               `json:"aiReply"`
 	AIReplyReading       string               `json:"aiReplyReading"`

@@ -68,15 +68,15 @@ p26 = Path("models/phase26")
 p26.mkdir(parents=True, exist_ok=True)
 
 sv_dir = p26 / "sensevoice-small-int8"
-if not (sv_dir / "model_quant.onnx").exists():
-    print("  下载 SenseVoice-Small int8 ONNX 本地权重...")
-    snapshot_download("FunAudioLLM/SenseVoiceSmall-onnx", local_dir=str(sv_dir))
+print("  校验/续传 SenseVoice-Small int8 ONNX 本地权重...")
+snapshot_download("FunAudioLLM/SenseVoiceSmall-onnx", local_dir=str(sv_dir))
+assert (sv_dir / "model_quant.onnx").is_file() and (sv_dir / "model_quant.onnx").stat().st_size > 0, "SenseVoice model_quant.onnx 缺失"
 print("  ✅ SenseVoice-Small int8 已就绪:", sv_dir)
 
 qw_dir = p26 / "qwen3-asr-0.6b-bf16"
-if not (qw_dir / "config.json").exists():
-    print("  下载 Qwen3-ASR-0.6B-bf16 MLX 本地权重...")
-    snapshot_download("mlx-community/Qwen3-ASR-0.6B-bf16", local_dir=str(qw_dir))
+print("  校验/续传 Qwen3-ASR-0.6B-bf16 MLX 本地权重...")
+snapshot_download("mlx-community/Qwen3-ASR-0.6B-bf16", local_dir=str(qw_dir))
+assert any(p.stat().st_size > 0 for p in qw_dir.glob("*.safetensors")), "Qwen3-ASR *.safetensors 权重文件缺失"
 print("  ✅ Qwen3-ASR-0.6B-bf16 已就绪:", qw_dir)
 print("🎉 全部离线模型下载与完整性校验完成！日常运行将默认使用 HF_HUB_OFFLINE=1 纯离线启动。")
 PY2

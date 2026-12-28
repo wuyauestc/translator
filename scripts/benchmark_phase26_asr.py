@@ -45,7 +45,7 @@ import soundfile as sf
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "local-engine"))
 from asr_eval import evaluate_asr_case, summarize_asr_corpus  # noqa: E402
-from server import DEFAULT_WHISPER_MODEL, has_chinese_bridge  # noqa: E402
+from server import DEFAULT_FALLBACK_WHISPER as DEFAULT_WHISPER_MODEL, has_chinese_bridge  # noqa: E402
 
 
 def synth_clip_16k(parts: list[tuple[str, str]], pause_sec: float = 0.10, sr: int = 16000) -> np.ndarray:

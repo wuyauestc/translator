@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
 """
-EchoTalk Phase 2.6 Persistent Hybrid ASR Worker (Runs in isolated `.venv-phase26`).
+EchoTalk Phase 2.6.1 Persistent Hybrid ASR Worker (Runs in isolated `.venv-phase26`).
 
-Architecture (First-Principles Target-Language Routing + Dual-CTC × Audio-LLM Consensus):
-  - English (`en`): `Qwen3-ASR-0.6B-bf16` single-pass (~320ms on M5 Metal).
+First-Principles Architecture:
+  - English (`en`): `Qwen3-ASR-0.6B-bf16` single-pass.
   - Japanese (`ja`):
-      1. `SenseVoice-Small-int8` Dual-CTC (`ja` & `zh` tags on shared fbank features, ~90ms CPU, 0MB Metal)
-         extracts 60ms frame-timed Japanese tokens and per-frame posterior probabilities `P_JA(t)` vs `P_ZH(t)`.
-      2. High-confidence Japanese tokens (`P_JA >= 0.86`) and hiragana grammatical anchors remain locked,
-         making Japanese context corruption mathematically impossible.
-      3. Only low-confidence spans with positive Mandarin acoustic support (`P_ZH` vs `P_JA`) are sliced
-         with 0.25s silence padding (zero neighbor-particle bleed) and probed by `Qwen3-ASR-0.6B-bf16`.
-      4. A span is replaced ONLY when `SenseVoice-CTC(zh)` and `Qwen3-ASR-0.6B` reach cross-architecture
-         character consensus (eliminating uncorrelated homophone hallucinations on pure Japanese, 0 LLM calls).
-  - Mixed (`mixed`): `SenseVoice(auto)` 45ms acoustic LID routes English utterances to `en` and
-    Japanese/Kana utterances to `ja` Dual-CTC Consensus.
-
-Communicates with parent `server.py` over stdin/stdout JSON lines so models stay 100% warm in RAM
-while keeping main `.venv` dependencies completely untouched and allowing instant OS memory release on exit.
+      1. `SenseVoice-Small-int8` Dual-CTC (`ja` & `zh` tags on shared fbank features, ~90ms CPU)
+         using true `encoder_out_lens` (preserving final 4 frames / ~240ms tail).
+      2. High-confidence Japanese tokens (`P_JA >= 0.86`) and hiragana grammatical anchors stay locked
+         (`scorable=True, uncertain=False`).
+      3. Low-confidence candidate spans with positive Mandarin acoustic support are probed by `Qwen3-ASR-0.6B`.
+      4. Default Strict Consensus (`extract_consensus_mandarin`): replaces a span ONLY when both complete
+         Mandarin candidates match as an intact ordered string after 1-to-1 glyph normalization (preventing
+         polarity/antonym inversions like 可以 vs 不可以 or 太贵 vs 太便宜).
+      5. Disputed or unconfirmed low-confidence spans keep the original candidate, record both candidates,
+         and mark `uncertain=True, scorable=False` with exact output character offsets and `ctc_approx_window`
+         timestamps so downstream pronunciation scoring never mis-scores Chinese or uncertain audio as Japanese.
+  - Mixed (`mixed`): `SenseVoice(auto)` acoustic LID + kana check on full `encoder_out_lens`.
 """
 
 import base64
 import difflib
-import io
 import json
 import os
 import re
@@ -37,7 +35,6 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 import mlx.core as mx
 import numpy as np
 import psutil
-import soundfile as sf
 
 HERE = Path(__file__).resolve().parent
 MODELS_PHASE26_DIR = HERE / "models" / "phase26"
@@ -46,7 +43,6 @@ QWEN3_ASR_DIR = Path(os.environ.get("ECHOTALK_QWEN_ASR_DIR", str(MODELS_PHASE26_
 
 RE_HAN_RUN = re.compile(r"[\u4E00-\u9FFF]+")
 RE_KANA_ANY = re.compile(r"[\u3040-\u30FF]")
-RE_EN_WORDS = re.compile(r"[A-Za-z]{2,}")
 RE_PUNCT = re.compile(r"^[、。，,！？!?.；;\s]+$")
 SIL_PAD_250MS = np.zeros(4000, dtype=np.float32)
 
@@ -69,10 +65,25 @@ def _longest_common_substr(a: str, b: str) -> str:
 
 def extract_consensus_mandarin(orig_ja: str, sv_zh_raw: str, qwen_raw: str) -> str | None:
     """
-    Deterministic cross-architecture acoustic consensus (ZERO LLM calls, ZERO hardcoded wordlists):
-    Accepts a Mandarin span ONLY when non-autoregressive CTC-ZH (SenseVoice) and autoregressive
-    Audio-LLM (Qwen3-ASR) independently agree on shared Chinese characters on the isolated slice.
+    Minimal Strict Cross-Architecture Consensus (Phase 2.6.1 P0-1 Default):
+      - Extracts the complete Han sequence from SenseVoice-ZH and Qwen3-ASR.
+      - Requires full ordered equality after 1-to-1 Traditional->Simplified glyph folding (`len >= 2`).
+      - Never uses unordered character-set overlap, never truncates prefixes/suffixes (which could strip
+        negations like '不'), and never falls back to a single model when the two disagree.
     """
+    sv_han = "".join(RE_HAN_RUN.findall(sv_zh_raw))
+    q_han = "".join(RE_HAN_RUN.findall(qwen_raw))
+    if not sv_han or not q_han:
+        return None
+    sv_norm = sv_han.translate(MINI_TRAD_TO_SIMP)
+    q_norm = q_han.translate(MINI_TRAD_TO_SIMP)
+    if len(q_norm) < 2 or sv_norm != q_norm:
+        return None
+    return q_han
+
+
+def extract_legacy_consensus_mandarin(orig_ja: str, sv_zh_raw: str, qwen_raw: str) -> str | None:
+    """Retained ONLY as an experimental baseline (`consensus_mode='legacy'`) for A/B/C replay audits."""
     sv_han = "".join(RE_HAN_RUN.findall(sv_zh_raw))
     if not sv_han:
         return None
@@ -94,43 +105,64 @@ def extract_consensus_mandarin(orig_ja: str, sv_zh_raw: str, qwen_raw: str) -> s
     q_han = "".join(RE_HAN_RUN.findall(best_clause))
     if not q_han or (len(q_han) == 1 and len(sv_han) == 1):
         return None
-
-    # Guard against accidental 1-character collisions on long loanword transliterations (>=4 chars)
     if best_ov == 1 and max(len(sv_han), len(q_han)) >= 4:
         return None
-
-    # Case 1: Preserve shared Japanese kanji prefix if SenseVoice kept it from orig_ja while completing the Mandarin suffix
     if len(orig_ja) >= 2 and len(sv_han) > len(orig_ja) and sv_han.startswith(orig_ja[:2]):
         suffix = sv_han[2:]
         if len(suffix) >= 2 and suffix in q_han:
             return sv_han
-
-    # Case 2: Trim 1-2 character Japanese particle bleed at slice edges using SenseVoice's kana-aware Han boundary
     if len(sv_han) >= 2 and sv_han in q_han and (len(q_han) - len(sv_han)) <= 2:
         return sv_han
     if len(q_han) >= 2 and q_han in sv_han and (len(sv_han) - len(q_han)) <= 2:
         return q_han
-
-    # Case 3: Strip discordant 1-2 char boundary tails when both models share a clean >=3-char Mandarin core
     lcs = _longest_common_substr(sv_han, q_han)
     if len(lcs) >= 3 and (len(sv_han) - len(lcs)) <= 2 and (len(q_han) - len(lcs)) <= 2:
         return lcs
-
     return q_han
 
 
+def verify_model_directories(sv_dir: Path = SENSEVOICE_DIR, qw_dir: Path = QWEN3_ASR_DIR) -> tuple[bool, str]:
+    req_sv = ["model_quant.onnx", "config.yaml", "am.mvn", "chn_jpn_yue_eng_ko_spectok.bpe.model"]
+    for fname in req_sv:
+        fp = sv_dir / fname
+        if not fp.is_file() or fp.stat().st_size == 0:
+            return False, f"Missing or empty SenseVoice file: {fp}"
+
+    cfg_path = qw_dir / "config.json"
+    if not cfg_path.is_file() or cfg_path.stat().st_size == 0:
+        return False, f"Missing or empty Qwen3-ASR config: {cfg_path}"
+
+    idx_path = qw_dir / "model.safetensors.index.json"
+    if idx_path.is_file() and idx_path.stat().st_size > 0:
+        try:
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+            shards = set((idx_data.get("weight_map") or {}).values())
+            if not shards:
+                return False, f"Empty weight_map in {idx_path}"
+            for sh in shards:
+                sp = qw_dir / sh
+                if not sp.is_file() or sp.stat().st_size == 0:
+                    return False, f"Missing Qwen3-ASR weight shard: {sp}"
+        except Exception as exc:
+            return False, f"Invalid Qwen3-ASR index json: {exc}"
+    else:
+        safetensors = [p for p in qw_dir.glob("*.safetensors") if p.is_file() and p.stat().st_size > 0]
+        if not safetensors:
+            return False, f"No non-empty *.safetensors weights in {qw_dir}"
+
+    return True, "ok"
+
+
 class HybridASREngine:
-    def __init__(self) -> None:
+    def __init__(self, consensus_mode: str = "strict") -> None:
         from funasr_onnx import SenseVoiceSmall
         from qwen3_asr_mlx import Qwen3ASR
 
-        req_sv = ["model_quant.onnx", "config.yaml", "am.mvn", "chn_jpn_yue_eng_ko_spectok.bpe.model"]
-        missing = [f for f in req_sv if not (SENSEVOICE_DIR / f).exists()]
-        if missing:
-            raise RuntimeError(f"Missing SenseVoice int8 files in {SENSEVOICE_DIR}: {missing}")
-        if not (QWEN3_ASR_DIR / "config.json").exists():
-            raise RuntimeError(f"Missing Qwen3-ASR-0.6B weights in {QWEN3_ASR_DIR}")
+        ok, reason = verify_model_directories(SENSEVOICE_DIR, QWEN3_ASR_DIR)
+        if not ok:
+            raise RuntimeError(reason)
 
+        self.consensus_mode = consensus_mode
         t0 = time.perf_counter()
         self.sv = SenseVoiceSmall(str(SENSEVOICE_DIR), batch_size=1, quantize=True)
         self.qwen = Qwen3ASR.from_pretrained(QWEN3_ASR_DIR)
@@ -141,9 +173,11 @@ class HybridASREngine:
         self.load_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     def _run_ctc_on_feats(self, feats: np.ndarray, feats_len: np.ndarray, lang: str) -> tuple[np.ndarray, np.ndarray, str]:
-        T = int(feats_len[0].item())
         lid, tnid = self.sv.read_tags(lang, "withitn")
-        logits, _ = self.sv.infer(feats, feats_len, np.array(lid, dtype=np.int32), np.array(tnid, dtype=np.int32))
+        logits, encoded_lengths = self.sv.infer(
+            feats, feats_len, np.array(lid, dtype=np.int32), np.array(tnid, dtype=np.int32)
+        )
+        T = int(encoded_lengths[0].item())
         x = logits[0, :T, :]
         mxv = np.max(x, axis=-1, keepdims=True)
         probs = np.exp(x - mxv)
@@ -168,12 +202,16 @@ class HybridASREngine:
         wf: np.ndarray,
         sr: int = 16000,
         pre_feats: tuple[np.ndarray, np.ndarray] | None = None,
+        consensus_mode: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        mode = consensus_mode or getattr(self, "consensus_mode", "strict")
+        consensus_fn = extract_legacy_consensus_mandarin if mode == "legacy" else extract_consensus_mandarin
+
         t0 = time.perf_counter()
         feats, feats_len = pre_feats if pre_feats is not None else self.sv.extract_feat([wf])
-        T = int(feats_len[0].item())
         ids_ja, pmax_ja, _ = self._run_ctc_on_feats(feats, feats_len, "ja")
         ids_zh, pmax_zh, _ = self._run_ctc_on_feats(feats, feats_len, "zh")
+        T = len(ids_ja)
         t_sv = (time.perf_counter() - t0) * 1000
 
         toks: list[dict[str, Any]] = []
@@ -201,6 +239,7 @@ class HybridASREngine:
             mx.clear_cache()
             return (res.text or "").strip(), {"route": "ja_fallback_qwen", "svMs": round(t_sv, 1)}
 
+        # Frozen Phase 2.6 acoustic confidence thresholds (no post-hoc tuning on the 36 dev clips)
         n = len(toks)
         in_dip = [False] * n
         for idx, tk in enumerate(toks):
@@ -210,7 +249,6 @@ class HybridASREngine:
             if tk["pja"] < 0.86 and not (is_pure_hira and tk["pja"] >= 0.78):
                 in_dip[idx] = True
 
-        # Expand dip across immediately adjacent Katakana or non-high-conf Kanji belonging to the same content word
         changed = True
         while changed:
             changed = False
@@ -228,15 +266,43 @@ class HybridASREngine:
                     changed = True
 
         out_pieces: list[str] = []
+        segments: list[dict[str, Any]] = []
+        slots_detail: list[dict[str, Any]] = []
+        replaced_spans: list[dict[str, Any]] = []
+        char_cursor = 0
         probe_cnt = 0
-        replaced_spans: list[dict[str, str]] = []
         t_qw0 = time.perf_counter()
         i = 0
+
         while i < n:
             if not in_dip[i]:
-                out_pieces.append(toks[i]["text"])
-                i += 1
+                j = i + 1
+                while j < n and not in_dip[j]:
+                    j += 1
+                ja_chunk = "".join(toks[k]["text"] for k in range(i, j))
+                c_start = char_cursor
+                c_end = c_start + len(ja_chunk)
+                out_pieces.append(ja_chunk)
+                char_cursor = c_end
+                stripped_chunk = ja_chunk.strip()
+                if stripped_chunk and not RE_PUNCT.match(stripped_chunk):
+                    dur_est = max(0.06, round(toks[j - 1]["t1"] - toks[i]["t0"], 2))
+                    is_short = dur_est < 0.24 or len(RE_PUNCT.sub("", stripped_chunk)) == 0
+                    segments.append({
+                        "start": round(toks[i]["t0"], 2),
+                        "end": round(toks[j - 1]["t1"], 2),
+                        "charStart": c_start,
+                        "charEnd": c_end,
+                        "text": ja_chunk,
+                        "lang": "ja",
+                        "source": "sensevoice_ja_ctc",
+                        "boundaryKind": "ctc_approx_window",
+                        "uncertain": is_short,
+                        "scorable": not is_short,
+                    })
+                i = j
                 continue
+
             j = i
             while j < n and in_dip[j]:
                 j += 1
@@ -272,31 +338,100 @@ class HybridASREngine:
                 )
             )
 
+            l_sec = max(0.0, (f_s - 4) * 0.06)
+            r_sec = min(len(wf) / sr, (f_e - 4) * 0.06 + 0.06)
+            if r_sec <= l_sec + 0.12:
+                l_sec = max(0.0, toks[i]["t0"] - 0.08)
+                r_sec = min(len(wf) / sr, toks[j - 1]["t1"] + 0.12)
+
             chosen = None
             qtxt = ""
+            q_lang = ""
             if suspect:
                 probe_cnt += 1
-                l_sec = max(0.0, (f_s - 4) * 0.06)
-                r_sec = min(len(wf) / sr, (f_e - 4) * 0.06 + 0.06)
-                if r_sec <= l_sec + 0.12:
-                    l_sec = max(0.0, toks[i]["t0"] - 0.08)
-                    r_sec = min(len(wf) / sr, toks[j - 1]["t1"] + 0.12)
                 padded_clip = np.concatenate([SIL_PAD_250MS, wf[int(l_sec * sr) : int(r_sec * sr)], SIL_PAD_250MS])
                 qr = self.qwen.transcribe(padded_clip)
                 qtxt = (qr.text or "").strip()
-                if qr.language == "Chinese":
-                    chosen = extract_consensus_mandarin(span_txt, sv_zh_txt, qtxt)
+                q_lang = qr.language or ""
+                if q_lang == "Chinese":
+                    chosen = consensus_fn(span_txt, sv_zh_txt, qtxt)
 
             if chosen:
-                if out_pieces and len(out_pieces[-1]) == 1 and chosen.startswith(out_pieces[-1]):
-                    chosen = chosen[1:]
-                if j < n and len(toks[j]["text"]) == 1 and chosen.endswith(toks[j]["text"]):
-                    chosen = chosen[:-1]
+                if mode == "legacy":
+                    if out_pieces and len(out_pieces[-1]) == 1 and chosen.startswith(out_pieces[-1]):
+                        chosen = chosen[1:]
+                    if j < n and len(toks[j]["text"]) == 1 and chosen.endswith(toks[j]["text"]):
+                        chosen = chosen[:-1]
                 final_sp = chosen or span_txt
+                c_start = char_cursor
+                c_end = c_start + len(final_sp)
                 out_pieces.append(final_sp)
-                replaced_spans.append({"ja": span_txt, "svZh": sv_zh_txt, "qwenZh": qtxt, "chosen": final_sp})
+                char_cursor = c_end
+                src_tag = "strict_consensus_zh" if mode != "legacy" else "legacy_consensus_zh"
+                rep_entry = {
+                    "ja": span_txt,
+                    "svZh": sv_zh_txt,
+                    "qwenZh": qtxt,
+                    "chosen": final_sp,
+                    "charStart": c_start,
+                    "charEnd": c_end,
+                    "approxStartSec": round(l_sec, 2),
+                    "approxEndSec": round(r_sec, 2),
+                    "source": src_tag,
+                    "uncertain": False,
+                }
+                replaced_spans.append(rep_entry)
+                slots_detail.append(rep_entry)
+                segments.append({
+                    "start": round(l_sec, 2),
+                    "end": round(r_sec, 2),
+                    "charStart": c_start,
+                    "charEnd": c_end,
+                    "text": final_sp,
+                    "lang": "zh",
+                    "source": src_tag,
+                    "boundaryKind": "ctc_approx_window",
+                    "jaCandidate": span_txt,
+                    "zhCandidate": final_sp,
+                    "uncertain": False,
+                    "scorable": False,
+                })
             else:
+                c_start = char_cursor
+                c_end = c_start + len(span_txt)
                 out_pieces.append(span_txt)
+                char_cursor = c_end
+                # If both models saw Chinese/Mandarin evidence or disagreed on a suspect slot, mark uncertain & non-scorable!
+                is_disputed_zh = bool(suspect and (q_lang == "Chinese" or (m_zh > m_ja and len(sv_han) >= 2)))
+                is_uncertain_slot = bool(is_disputed_zh or min_pja < 0.75)
+                src_tag = "disputed_code_switch" if is_disputed_zh else "low_conf_ja_ctc"
+                if suspect:
+                    slots_detail.append({
+                        "ja": span_txt,
+                        "svZh": sv_zh_txt,
+                        "qwenZh": qtxt,
+                        "chosen": None,
+                        "charStart": c_start,
+                        "charEnd": c_end,
+                        "approxStartSec": round(l_sec, 2),
+                        "approxEndSec": round(r_sec, 2),
+                        "source": src_tag,
+                        "uncertain": True,
+                    })
+                segments.append({
+                    "start": round(l_sec, 2),
+                    "end": round(r_sec, 2),
+                    "charStart": c_start,
+                    "charEnd": c_end,
+                    "text": span_txt,
+                    "lang": "uncertain" if is_disputed_zh else "ja",
+                    "source": src_tag,
+                    "boundaryKind": "ctc_approx_window",
+                    "jaCandidate": span_txt,
+                    "zhCandidate": qtxt or sv_zh_txt if suspect else "",
+                    "uncertain": is_uncertain_slot,
+                    "scorable": not is_uncertain_slot,
+                })
             i = j
 
         if probe_cnt > 0:
@@ -304,27 +439,29 @@ class HybridASREngine:
         t_qw = (time.perf_counter() - t_qw0) * 1000
         return "".join(out_pieces), {
             "route": "ja_dual_ctc_qwen_consensus",
+            "consensusMode": mode,
             "svMs": round(t_sv, 1),
             "qwenMs": round(t_qw, 1),
             "probes": probe_cnt,
             "replaced": replaced_spans,
+            "slots": slots_detail,
+            "segments": segments,
         }
 
-    def transcribe(self, wf_16k: np.ndarray, target_lang: str) -> dict[str, Any]:
+    def transcribe(self, wf_16k: np.ndarray, target_lang: str, consensus_mode: str | None = None) -> dict[str, Any]:
         t0 = time.perf_counter()
         if len(wf_16k) < 1600:
-            return {"text": "", "route": "too_short", "latencyMs": 0.0}
+            return {"ok": True, "text": "", "route": "too_short", "latencyMs": 0.0, "segments": []}
 
         lang = (target_lang or "en").strip().lower()
         if lang == "en":
             txt, meta = self._transcribe_en(wf_16k)
         elif lang == "ja":
-            txt, meta = self._transcribe_ja_consensus(wf_16k, 16000)
+            txt, meta = self._transcribe_ja_consensus(wf_16k, 16000, consensus_mode=consensus_mode)
         else:
-            # 'mixed' mode: 45ms acoustic LID probe on shared SenseVoice fbank features!
             feats, feats_len = self.sv.extract_feat([wf_16k])
             ids_auto, _, lid_tag = self._run_ctc_on_feats(feats, feats_len, "auto")
-            T = int(feats_len[0].item())
+            T = len(ids_auto)
             auto_pieces, prev = [], -1
             for f in range(4, T):
                 tid = int(ids_auto[f])
@@ -333,7 +470,9 @@ class HybridASREngine:
                 prev = tid
             auto_txt = "".join(auto_pieces)
             if "<|ja|>" in lid_tag or RE_KANA_ANY.search(auto_txt):
-                txt, meta = self._transcribe_ja_consensus(wf_16k, 16000, pre_feats=(feats, feats_len))
+                txt, meta = self._transcribe_ja_consensus(
+                    wf_16k, 16000, pre_feats=(feats, feats_len), consensus_mode=consensus_mode
+                )
                 meta["mixedDetected"] = "ja"
             else:
                 txt, meta = self._transcribe_en(wf_16k)
@@ -350,14 +489,17 @@ class HybridASREngine:
 
 
 def main() -> int:
+    consensus_mode = os.environ.get("ECHOTALK_CONSENSUS_MODE", "strict").strip().lower() or "strict"
     try:
-        engine = HybridASREngine()
+        engine = HybridASREngine(consensus_mode=consensus_mode)
     except Exception as exc:
         sys.stdout.write(json.dumps({"ok": False, "ready": False, "error": str(exc)}, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 1
 
-    sys.stdout.write(json.dumps({"ok": True, "ready": True, "loadMs": engine.load_ms}, ensure_ascii=False) + "\n")
+    sys.stdout.write(
+        json.dumps({"ok": True, "ready": True, "loadMs": engine.load_ms, "consensusMode": consensus_mode}, ensure_ascii=False) + "\n"
+    )
     sys.stdout.flush()
 
     for line in sys.stdin:
@@ -376,9 +518,10 @@ def main() -> int:
             else:
                 pcm_b64 = req.get("pcmFloat32Base64", "")
                 target_lang = req.get("targetLang", "en")
+                c_mode = req.get("consensusMode") or None
                 raw = base64.b64decode(pcm_b64)
                 wf = np.frombuffer(raw, dtype=np.float32).copy()
-                resp = engine.transcribe(wf, target_lang)
+                resp = engine.transcribe(wf, target_lang, consensus_mode=c_mode)
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")

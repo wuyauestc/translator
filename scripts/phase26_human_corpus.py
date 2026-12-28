@@ -48,7 +48,13 @@ MODELS_PHASE26_DIR = ROOT / "local-engine" / "models" / "phase26"
 SENSEVOICE_DIR = Path(os.environ.get("ECHOTALK_SENSEVOICE_DIR", str(MODELS_PHASE26_DIR / "sensevoice-small-int8")))
 QWEN3_ASR_DIR = Path(os.environ.get("ECHOTALK_QWEN_ASR_DIR", str(MODELS_PHASE26_DIR / "qwen3-asr-0.6b-bf16")))
 
-MODEL_ORDER = ["whisper-large-v3-turbo", "SenseVoice-Small-int8", "Qwen3-ASR-0.6B-bf16"]
+MODEL_ORDER = [
+    "whisper-large-v3-turbo",
+    "SenseVoice-Small-int8",
+    "Qwen3-ASR-0.6B-bf16",
+    "hybrid-phase26-fixed",
+    "hybrid-phase26-mixed",
+]
 
 # 36 natural, fixed-script real-life code-switching & control prompts (16 JA+ZH, 12 EN+ZH, 8 Pure-JA)
 DEFAULT_PROMPTS: list[dict[str, Any]] = [
@@ -374,9 +380,37 @@ def run_isolated_worker(model_key: str, job_json_path: str, out_json_path: str) 
             load_and_warmup_ms = round((time.perf_counter() - t_load0) * 1000, 1)
             mx.reset_peak_memory()
 
-            def infer_fn(wav_path: str, _lang: str) -> str:
+            def infer_fn(wav_path: str, _lang: str):
                 res = q_model.transcribe(str(wav_path))
-                return (res.text or "").strip()
+                return (res.text or "").strip(), {}
+
+        elif model_key in ("hybrid-phase26-fixed", "hybrid-phase26-mixed"):
+            import mlx.core as mx
+            sys.path.insert(0, str(ROOT / "local-engine"))
+            from hybrid_asr_worker import HybridASREngine
+
+            use_mlx = True
+            h_engine = HybridASREngine()
+            load_and_warmup_ms = round((time.perf_counter() - t_load0) * 1000, 1)
+            mx.reset_peak_memory()
+            version_info = (
+                f"hybrid-phase26({h_engine.consensus_mode}): "
+                f"funasr-onnx=={_pkg_ver('funasr-onnx')} + qwen3-asr-mlx=={_pkg_ver('qwen3-asr-mlx')}"
+            )
+            force_mixed = model_key == "hybrid-phase26-mixed"
+
+            def infer_fn(wav_path: str, lang: str):
+                wf = _load_wav_16k_float32(wav_path)
+                out = h_engine.transcribe(wf, "mixed" if force_mixed else lang)
+                extra = {
+                    "route": out.get("route", ""),
+                    "mixedDetected": out.get("mixedDetected", ""),
+                    "consensusMode": out.get("consensusMode", ""),
+                    "probes": out.get("probes", 0),
+                    "replaced": out.get("replaced", []),
+                    "slots": out.get("slots", []),
+                }
+                return (out.get("text") or "").strip(), extra
 
         else:
             raise ValueError(f"Unknown model key: {model_key}")
@@ -385,7 +419,11 @@ def run_isolated_worker(model_key: str, job_json_path: str, out_json_path: str) 
         lats: list[float] = []
         for it in items:
             t0 = time.perf_counter()
-            raw_txt = infer_fn(it["wavPath"], it["lang"])
+            inf_res = infer_fn(it["wavPath"], it["lang"])
+            if isinstance(inf_res, tuple):
+                raw_txt, extra_meta = inf_res
+            else:
+                raw_txt, extra_meta = inf_res, {}
             lat_ms = round((time.perf_counter() - t0) * 1000, 1)
             lats.append(lat_ms)
             outputs.append({
@@ -393,6 +431,7 @@ def run_isolated_worker(model_key: str, job_json_path: str, out_json_path: str) 
                 "wavPath": it["wavPath"],
                 "rawTranscript": raw_txt,
                 "latencyMs": lat_ms,
+                **extra_meta,
             })
 
         mem_info: dict[str, Any] = {"rssMb": round(proc.memory_info().rss / (1024 * 1024), 1)}
@@ -411,6 +450,8 @@ def run_isolated_worker(model_key: str, job_json_path: str, out_json_path: str) 
                 "avg": round(statistics.mean(lats), 1) if lats else 0.0,
                 "p50": percentile(lats, 50),
                 "p95": percentile(lats, 95),
+                "max": round(max(lats), 1) if lats else 0.0,
+                "over1000MsCount": sum(1 for x in lats if x > 1000.0),
             },
             "memoryMb": mem_info,
             "rawOutputs": outputs,
@@ -484,6 +525,9 @@ def _dispatch_three_models(items: list[dict[str, Any]]) -> tuple[dict[str, Any],
                         )
                         ev["id"] = it["id"]
                         ev["latencyMs"] = ro["latencyMs"]
+                        for opt_k in ("route", "mixedDetected", "consensusMode", "probes", "replaced", "slots"):
+                            if opt_k in ro:
+                                ev[opt_k] = ro[opt_k]
                         cases.append(ev)
                     else:
                         cases.append({
@@ -837,10 +881,13 @@ def create_recorder_app(corpus_dir: Path | None = None):
             info = sf.info(io.BytesIO(raw_bytes))
         except Exception as exc:
             return JSONResponse(status_code=400, content={"ok": False, "error": f"Invalid WAV payload: {exc}"})
-        if info.samplerate != 16000 or info.channels != 1 or info.frames < 4000:
+        if info.format != "WAV" or info.subtype != "PCM_16" or info.samplerate != 16000 or info.channels != 1 or info.frames < 4000:
             return JSONResponse(
                 status_code=400,
-                content={"ok": False, "error": f"Expected 16kHz mono WAV >=0.25s, got {info.samplerate}Hz ch={info.channels}"},
+                content={
+                    "ok": False,
+                    "error": f"Expected 16kHz mono PCM_16 WAV >=0.25s, got {info.format}/{info.subtype} {info.samplerate}Hz ch={info.channels}",
+                },
             )
 
         target_dir.mkdir(parents=True, exist_ok=True)

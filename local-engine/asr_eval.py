@@ -22,6 +22,8 @@ from server import has_chinese_bridge
 
 RE_PUNCT_SPACE = re.compile(r"[\s。、，,．.！？!?「」『』（）()・…\-\~〜'\"“”‘’]+")
 RE_EN_WORDS = re.compile(r"[a-z0-9']+")
+RE_HAN_CHARS = re.compile(r"[\u4E00-\u9FFF]+")
+NEGATION_CHARS = set("不没無无非别未莫勿")
 
 # Standard 1-to-1 Traditional -> Simplified Chinese glyph mapping for evaluation ONLY (never mutates user transcript!)
 _TRAD_TO_SIMP_SPECS = """
@@ -156,13 +158,11 @@ def classify_zh_target_match(zh_target: str, raw_transcript: str) -> tuple[str, 
     return "missed_or_assimilated", edit_distance_seq(target, norm_clean)
 
 
-def score_ja_context_with_slots(parts: list[tuple[str, str]], raw_transcript: str) -> tuple[float | None, float | None]:
+def _score_ja_context_and_extract_slot(parts: list[tuple[str, str]], raw_transcript: str) -> tuple[float | None, float | None, str]:
     """
-    Measure Japanese surrounding-context CER & Recall WITHOUT applying Chinese Traditional->Simplified
-    mapping to Japanese Kanji (preserving 語/週/駅/etc.) and WITHOUT double-counting Chinese bridge errors
-    into Japanese context error rate:
-      - Expands ('ja', txt) parts into exact expected Japanese character tokens
-      - Models each ('zh', txt) part as a bounded wildcard slot absorbing up to max(2*len, len+3) chars at 0 JA cost
+    Bounded-slot DP measuring Japanese context CER & Recall while ALSO backtracing the exact
+    realized substring absorbed by the Chinese slot(s), so extra/negated modifiers inside the slot
+    (e.g. '不加班' vs '加班', '你换一下的' vs '换一下') are detected explicitly!
     """
     tokens: list[tuple[str, Any]] = []
     total_ja = 0
@@ -179,32 +179,43 @@ def score_ja_context_with_slots(parts: list[tuple[str, str]], raw_transcript: st
             tokens.append(("slot", max_absorb))
 
     if total_ja == 0:
-        return None, None
+        return None, None, ""
 
-    hyp = katakana_to_hiragana(strip_punct(raw_transcript))
+    raw_stripped = strip_punct(raw_transcript)
+    hyp = katakana_to_hiragana(raw_stripped)
     m, n = len(tokens), len(hyp)
 
-    # 1. Minimum Japanese-context edit distance DP
     INF = 10**9
     dp = [[INF] * (n + 1) for _ in range(m + 1)]
-    for j in range(n + 1):
+    parent: list[list[tuple[int, int] | None]] = [[None] * (n + 1) for _ in range(m + 1)]
+    dp[0][0] = 0
+    for j in range(1, n + 1):
         dp[0][j] = j
+        parent[0][j] = (0, j - 1)
 
-    # 2. Maximum Japanese-context matched characters DP (for recall)
     mdp = [[0] * (n + 1) for _ in range(m + 1)]
 
     for i in range(1, m + 1):
         kind, val = tokens[i - 1]
         if kind == "ja":
             dp[i][0] = dp[i - 1][0] + 1
+            parent[i][0] = (i - 1, 0)
             mdp[i][0] = mdp[i - 1][0]
             for j in range(1, n + 1):
                 cost = 0 if hyp[j - 1] == val else 1
-                dp[i][j] = min(
-                    dp[i - 1][j] + 1,      # delete expected JA char
-                    dp[i][j - 1] + 1,      # insert extra char in JA region
-                    dp[i - 1][j - 1] + cost,
-                )
+                c_sub = dp[i - 1][j - 1] + cost
+                c_del = dp[i - 1][j] + 1
+                c_ins = dp[i][j - 1] + 1
+                if c_sub <= c_del and c_sub <= c_ins:
+                    dp[i][j] = c_sub
+                    parent[i][j] = (i - 1, j - 1)
+                elif c_del <= c_ins:
+                    dp[i][j] = c_del
+                    parent[i][j] = (i - 1, j)
+                else:
+                    dp[i][j] = c_ins
+                    parent[i][j] = (i, j - 1)
+
                 mdp[i][j] = max(
                     mdp[i - 1][j],
                     mdp[i][j - 1],
@@ -214,19 +225,138 @@ def score_ja_context_with_slots(parts: list[tuple[str, str]], raw_transcript: st
             max_abs = int(val)
             for j in range(n + 1):
                 lo = max(0, j - max_abs)
-                best_edit = min(dp[i - 1][j - k] for k in range(0, j - lo + 1))
-                if j > 0:
-                    best_edit = min(best_edit, dp[i][j - 1] + 1)
+                best_edit = INF
+                best_p: tuple[int, int] = (i - 1, j)
+                for k in range(0, j - lo + 1):
+                    cand = dp[i - 1][j - k]
+                    if cand < best_edit:
+                        best_edit = cand
+                        best_p = (i - 1, j - k)
+                if j > 0 and dp[i][j - 1] + 1 < best_edit:
+                    best_edit = dp[i][j - 1] + 1
+                    best_p = (i, j - 1)
                 dp[i][j] = best_edit
+                parent[i][j] = best_p
 
                 best_match = max(mdp[i - 1][j - k] for k in range(0, j - lo + 1))
                 if j > 0:
                     best_match = max(best_match, mdp[i][j - 1])
                 mdp[i][j] = best_match
 
+    # Backtrace realized characters absorbed by ("slot", ...) states
+    slot_End_by_i: dict[int, int] = {}
+    slot_Start_by_i: dict[int, int] = {}
+    ci, cj = m, n
+    while ci > 0 or cj > 0:
+        p = parent[ci][cj]
+        if p is None:
+            break
+        pi, pj = p
+        if ci > 0 and tokens[ci - 1][0] == "slot":
+            if ci not in slot_End_by_i:
+                slot_End_by_i[ci] = cj
+            if pi == ci - 1:
+                slot_Start_by_i[ci] = pj
+        ci, cj = pi, pj
+
+    slot_pieces = []
+    for idx_tok in sorted(slot_Start_by_i.keys()):
+        s0 = slot_Start_by_i[idx_tok]
+        e0 = slot_End_by_i.get(idx_tok, s0)
+        if e0 > s0:
+            slot_pieces.append(raw_stripped[s0:e0])
+
     cer = round(dp[m][n] / total_ja, 3)
     recall = round(mdp[m][n] / total_ja, 3)
+    return cer, recall, "".join(slot_pieces)
+
+
+def score_ja_context_with_slots(parts: list[tuple[str, str]], raw_transcript: str) -> tuple[float | None, float | None]:
+    cer, recall, _ = _score_ja_context_and_extract_slot(parts, raw_transcript)
     return cer, recall
+
+
+def classify_zh_span_semantics(
+    group: str,
+    zh_target: str,
+    raw_transcript: str,
+    zh_tier: str,
+    realized_ja_slot: str = "",
+) -> dict[str, Any]:
+    """
+    Distinguish keyword substring appearance (`zhMatchTier`) from complete Chinese span fidelity:
+      - 'exact_span': complete target Chinese phrase matched with ZERO extra/negating Chinese characters
+      - 'polarity_inverted': target keyword present, but extra unannotated negation ('不/没/无/非/别/未/勿') attached!
+      - 'extra_zh_chars': target keyword present, but extra unannotated Chinese characters attached (e.g. '你换一下的', '都加班')
+      - 'omitted_or_substituted': target Chinese phrase missing, partial, or assimilated
+      - 'not_applicable': pure target-language control item
+    """
+    target_clean = strip_punct(zh_target)
+    if not target_clean or group == "pure_ja":
+        return {
+            "status": "not_applicable",
+            "realizedSpan": None,
+            "extraZhChars": "",
+            "polarityInverted": False,
+            "needsManualReview": False,
+        }
+
+    target_fold = normalize_trad_glyphs(target_clean)
+    if zh_tier not in ("exact_simplified", "trad_glyph_normalized"):
+        return {
+            "status": "omitted_or_substituted",
+            "realizedSpan": realized_ja_slot or None,
+            "extraZhChars": "",
+            "polarityInverted": False,
+            "needsManualReview": zh_tier == "near_1char_typo",
+        }
+
+    if group == "en_zh":
+        # In EN+ZH, compare all Han characters in raw_transcript against Han characters in zh_target
+        target_han = "".join(RE_HAN_CHARS.findall(target_fold))
+        actual_han_raw = "".join(RE_HAN_CHARS.findall(raw_transcript))
+        actual_han_fold = normalize_trad_glyphs(actual_han_raw)
+        realized = actual_han_raw or strip_punct(raw_transcript)
+        extra = actual_han_fold.replace(target_han, "", 1) if target_han in actual_han_fold else actual_han_fold
+    else:
+        # In JA+ZH, inspect the DP-aligned realized slot between Japanese prefix and suffix
+        realized = realized_ja_slot
+        slot_fold = normalize_trad_glyphs(realized)
+        if target_fold and target_fold in slot_fold:
+            extra_raw = slot_fold.replace(target_fold, "", 1)
+            extra = "".join(RE_HAN_CHARS.findall(extra_raw))
+        else:
+            # Fallback check: check immediately preceding character before target in raw transcript for negation
+            norm_full = strip_punct(normalize_trad_glyphs(raw_transcript))
+            pos = norm_full.find(target_fold)
+            prev_ch = norm_full[pos - 1] if pos > 0 else ""
+            extra = prev_ch if prev_ch in NEGATION_CHARS else ""
+
+    if not extra:
+        return {
+            "status": "exact_span",
+            "realizedSpan": realized or target_clean,
+            "extraZhChars": "",
+            "polarityInverted": False,
+            "needsManualReview": False,
+        }
+
+    if any(ch in NEGATION_CHARS for ch in extra):
+        return {
+            "status": "polarity_inverted",
+            "realizedSpan": realized,
+            "extraZhChars": extra,
+            "polarityInverted": True,
+            "needsManualReview": False,
+        }
+
+    return {
+        "status": "extra_zh_chars",
+        "realizedSpan": realized,
+        "extraZhChars": extra,
+        "polarityInverted": False,
+        "needsManualReview": True,
+    }
 
 
 def evaluate_asr_case(
@@ -250,6 +380,7 @@ def evaluate_asr_case(
     en_recall: float | None = None
     ja_cer: float | None = None
     ja_recall: float | None = None
+    realized_ja_slot = ""
     pure_ja_cer: float | None = None
     pure_ja_zh_fp = False
 
@@ -266,7 +397,7 @@ def evaluate_asr_case(
             errors.append(f"zh_{zh_tier}")
 
     elif group == "ja_zh":
-        ja_cer, ja_recall = score_ja_context_with_slots(parts, raw)
+        ja_cer, ja_recall, realized_ja_slot = _score_ja_context_and_extract_slot(parts, raw)
         if ja_recall is not None and ja_recall < 0.6:
             errors.append("ja_context_lost")
         if zh_tier not in ("exact_simplified", "trad_glyph_normalized"):
@@ -283,6 +414,12 @@ def evaluate_asr_case(
         if pure_ja_zh_fp:
             errors.append("false_positive_zh_flag")
 
+    zh_sem = classify_zh_span_semantics(group, zh_target, raw, zh_tier, realized_ja_slot)
+    if zh_sem["status"] == "polarity_inverted":
+        errors.append("zh_polarity_inverted")
+    elif zh_sem["status"] == "extra_zh_chars":
+        errors.append("zh_extra_unannotated_chars")
+
     return {
         "group": group,
         "expected": expected,
@@ -291,6 +428,11 @@ def evaluate_asr_case(
         "zhTarget": zh_target or None,
         "zhMatchTier": zh_tier,
         "zhEditDist": zh_dist,
+        "zhSpanStatus": zh_sem["status"],
+        "zhRealizedSpan": zh_sem["realizedSpan"],
+        "zhExtraChars": zh_sem["extraZhChars"],
+        "zhPolarityInverted": zh_sem["polarityInverted"],
+        "zhNeedsManualReview": zh_sem["needsManualReview"],
         "enContextWER": en_wer,
         "enContextRecall": en_recall,
         "jaContextCER": ja_cer,
@@ -330,15 +472,26 @@ def summarize_asr_corpus(case_results: list[dict[str, Any]]) -> dict[str, Any]:
         exact = sum(1 for c in items if c["zhMatchTier"] == "exact_simplified")
         glyph = sum(1 for c in items if c["zhMatchTier"] in ("exact_simplified", "trad_glyph_normalized"))
         near = sum(1 for c in items if c["zhMatchTier"] == "near_1char_typo")
+        exact_span = sum(1 for c in items if c.get("zhSpanStatus") == "exact_span")
+        polarity_inv = sum(1 for c in items if c.get("zhSpanStatus") == "polarity_inverted")
+        extra_zh = sum(1 for c in items if c.get("zhSpanStatus") == "extra_zh_chars")
+        omitted_zh = sum(1 for c in items if c.get("zhSpanStatus") == "omitted_or_substituted")
+        manual_rev = sum(1 for c in items if c.get("zhNeedsManualReview"))
         return {
             "total": len(items),
             "verbatimSimplifiedHits": exact,
             "glyphNormalizedHits": glyph,
             "near1CharTypoCount": near,
+            "exactSpanHits": exact_span,
+            "polarityInvertedCount": polarity_inv,
+            "extraZhModifierCount": extra_zh,
+            "omittedOrAssimilatedCount": omitted_zh,
+            "manualSemanticReviewCount": manual_rev,
         }
 
     en_zh_tiers = count_tiers(en_cases)
     ja_zh_tiers = count_tiers(ja_cases)
+    total_polarity_inv = en_zh_tiers["polarityInvertedCount"] + ja_zh_tiers["polarityInvertedCount"]
 
     gate_failures: list[str] = []
     non_empty_rate = round(non_empty_cnt / total, 3)
@@ -356,6 +509,8 @@ def summarize_asr_corpus(case_results: list[dict[str, Any]]) -> dict[str, Any]:
         gate_failures.append(f"pure_ja_zh_false_positives ({pja_zh_fp})")
     if (en_cases or ja_cases) and (en_zh_tiers["glyphNormalizedHits"] + ja_zh_tiers["glyphNormalizedHits"]) == 0:
         gate_failures.append("zero_chinese_bridge_retention")
+    if total_polarity_inv > 0:
+        gate_failures.append(f"zh_polarity_inverted ({total_polarity_inv})")
 
     return {
         "total": total,
