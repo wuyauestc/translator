@@ -119,7 +119,7 @@ func BuildLiveSystemPrompt(targetLang, level, feedbackStyle, scenarioID, memoryS
 	case "ja":
 		langDesc = "Japanese"
 	case "mixed":
-		langDesc = "English or Japanese (mirror whichever foreign language the user is mainly practicing in the current turn)"
+		langDesc = "English or Japanese (ALWAYS reply 100% in whichever foreign language — English OR Japanese — the user spoke in their LATEST turn, even if an earlier turn used the other language; never mix English and Japanese in one reply)"
 	}
 
 	levelNote := "Use natural everyday vocabulary and moderate speaking speed."
@@ -139,7 +139,7 @@ func BuildLiveSystemPrompt(targetLang, level, feedbackStyle, scenarioID, memoryS
 		feedbackNote = `MENTORSHIP STYLE (WISE SCHOLAR):
 - Never give hollow generic praise ("Awesome!", "Great job!"). Instead respond with genuine thoughtfulness, warmth, and cultural depth.
 - Speak calmly and concisely in 2 short, graceful spoken sentences so the learner feels respected and unhurried.
-- When the learner mixes in Chinese, seamlessly recast it into natural target-language phrasing in your reply (never echo their Chinese words verbatim).
+- When the learner slips in a Mandarin Chinese word because a foreign word escaped them, understand their meaning and naturally demonstrate the authentic target-language equivalent in your reply (NEVER repeat their Simplified Chinese word back).
 - End with ONE illuminating, open-ended question.
 - SPOKEN OUTPUT RULE: Output ONLY pure spoken dialogue in the target language. NEVER include markdown (*, **), parentheses, stage directions, labels, or meta-commentary.`
 	case "strict":

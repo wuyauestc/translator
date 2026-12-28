@@ -288,8 +288,11 @@
                   </select>
                 </div>
                 <div>
-                  <label>本地语音识别（MLX Whisper）</label>
-                  <input type="text" id="set-local-whisper" class="input" value="mlx-community/whisper-large-v3-turbo">
+                  <label>本地语音识别引擎（离线中英日混说）</label>
+                  <select id="set-local-whisper" class="select">
+                    <option value="hybrid-phase26">Phase 2.6 双引擎混说识别（推荐 · 英语 Qwen3-ASR + 日语 SenseVoice×Qwen3 共识）</option>
+                    <option value="mlx-community/whisper-large-v3-turbo">Whisper large-v3-turbo（经典单模型基线）</option>
+                  </select>
                 </div>
                 <div>
                   <label>本地引擎地址</label>

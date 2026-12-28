@@ -39,7 +39,7 @@ type DeepSeekConfig struct {
 type LocalConfig struct {
 	BaseURL      string `json:"baseUrl"`
 	LLMModel     string `json:"llmModel"`     // e.g. mlx-community/Qwen3-4B-4bit or mlx-community/Qwen3-8B-4bit
-	WhisperModel string `json:"whisperModel"` // e.g. mlx-community/whisper-large-v3-turbo
+	WhisperModel string `json:"whisperModel"` // e.g. hybrid-phase26 or mlx-community/whisper-large-v3-turbo
 	TTSVoiceEn   string `json:"ttsVoiceEn"`   // e.g. af_heart / bm_george
 	TTSVoiceJa   string `json:"ttsVoiceJa"`   // e.g. jf_alpha / macos:Kyoko
 	AutoStart    bool   `json:"autoStart"`
@@ -101,7 +101,7 @@ func DefaultSettings() Settings {
 		Local: LocalConfig{
 			BaseURL:      "http://127.0.0.1:3891",
 			LLMModel:     "mlx-community/Qwen3-4B-4bit",
-			WhisperModel: "mlx-community/whisper-large-v3-turbo",
+			WhisperModel: "hybrid-phase26",
 			TTSVoiceEn:   "af_heart",
 			TTSVoiceJa:   "jf_alpha",
 			AutoStart:    true,

@@ -220,6 +220,31 @@ class TestASREvaluationMetrics(unittest.TestCase):
                 self.assertFalse(rep2["ok"])
                 self.assertFalse(rep2["evaluationComplete"])
 
+    def test_hybrid_consensus_rejects_uncorrelated_pure_ja_homophones(self):
+        from hybrid_asr_worker import extract_consensus_mandarin
+
+        # Pure JA uncorrelated Chinese homophones across CTC vs Audio-LLM -> None
+        self.assertIsNone(extract_consensus_mandarin("毎朝こへ", "可恨", "啊，卖呀！啥？口香"))
+        self.assertIsNone(extract_consensus_mandarin("動作", "動作", "那，都是啥"))
+        # 1-char random collision on >=4-char loanword transliteration -> None
+        self.assertIsNone(extract_consensus_mandarin("一括払い", "卡嘴了", "对，一卡次巴拉伊。"))
+
+    def test_hybrid_consensus_trims_particle_bleed_and_preserves_prefix(self):
+        from hybrid_asr import is_hybrid_requested
+        from hybrid_asr_worker import extract_consensus_mandarin
+
+        self.assertTrue(is_hybrid_requested("hybrid-phase26"))
+        self.assertTrue(is_hybrid_requested(""))
+        self.assertFalse(is_hybrid_requested("mlx-community/whisper-large-v3-turbo"))
+
+        # Particle bleed trimmed via kana-aware SenseVoice Han boundary
+        self.assertEqual(extract_consensus_mandarin("ァ表", "と发票", "和发票。"), "发票")
+        self.assertEqual(extract_consensus_mandarin("茶パン", "加班し", "都加班"), "加班")
+        # Discordant boundary tails stripped via >=3-char common Mandarin core
+        self.assertEqual(extract_consensus_mandarin("性价比高た", "性价比很高价", "性价比很高的油。"), "性价比很高")
+        # Shared Japanese kanji prefix preserved when completing Mandarin suffix
+        self.assertEqual(extract_consensus_mandarin("多分不太能", "は多分不太可能", "啊，大本不太可能。"), "多分不太可能")
+
 
 if __name__ == "__main__":
     unittest.main()

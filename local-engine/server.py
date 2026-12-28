@@ -29,12 +29,14 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from acoustic import analyze_acoustic_pair, decode_base64_audio
+from hybrid_asr import HybridASRClient, is_hybrid_available, is_hybrid_requested
 from tts_engine import LocalTTSEngine
 
-app = FastAPI(title="EchoTalk Local Offline Engine", version="2.5")
+app = FastAPI(title="EchoTalk Local Offline Engine", version="2.6")
 
 DEFAULT_LLM_MODEL = os.environ.get("ECHOTALK_LLM_MODEL", "mlx-community/Qwen3-4B-4bit")
-DEFAULT_WHISPER_MODEL = os.environ.get("ECHOTALK_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+DEFAULT_FALLBACK_WHISPER = "mlx-community/whisper-large-v3-turbo"
+DEFAULT_WHISPER_MODEL = os.environ.get("ECHOTALK_WHISPER_MODEL", "hybrid-phase26")
 MAX_CONTEXT_TOKENS = 4096
 
 tts_engine = LocalTTSEngine()
@@ -174,6 +176,12 @@ class ModelHub:
         self.llm_model = None
         self.llm_tokenizer = None
         self.whisper_name = DEFAULT_WHISPER_MODEL
+        self.hybrid_asr = HybridASRClient()
+        self.last_asr_backend = (
+            "hybrid-phase26 (SenseVoice-int8 + Qwen3-ASR-0.6B)"
+            if is_hybrid_available()
+            else DEFAULT_FALLBACK_WHISPER
+        )
 
     def ensure_llm(self, model_name: str):
         target = (model_name or DEFAULT_LLM_MODEL).strip()
@@ -210,7 +218,6 @@ class ModelHub:
             )
 
     def transcribe_pcm16_or_wav(self, wav_bytes: bytes, target_lang: str, whisper_model: str = "") -> dict[str, Any]:
-        import mlx_whisper
         from scipy.signal import resample_poly
 
         w_model = (whisper_model or self.whisper_name or DEFAULT_WHISPER_MODEL).strip()
@@ -226,37 +233,56 @@ class ModelHub:
             audio_np = resample_poly(audio_np, 16000 // g, int(sr) // g).astype(np.float32)
         audio_np = np.ascontiguousarray(audio_np, dtype=np.float32)
 
-        # Neutral, domain-free script prior: ZERO overlap with evaluation vocabulary!
-        if target_lang == "ja":
-            init_prompt = "こんにちは、今天は日本語と中文で話します。"
-        else:
-            init_prompt = "Hello, 今天 we speak English mixed with 中文."
-
         t0 = time.time()
-        try:
-            with self.gpu_lock:
-                self.state = "asr"
-                result = mlx_whisper.transcribe(
-                    audio_np,
-                    path_or_hf_repo=w_model,
-                    initial_prompt=init_prompt,
-                    condition_on_previous_text=False,
-                    temperature=0.0,
-                )
-                _clear_mlx_cache()
-        finally:
-            self.state = "idle"
+        use_hybrid = is_hybrid_requested(w_model) and is_hybrid_available()
+        raw_segs: list[dict[str, Any]] = []
 
-        text = (result.get("text") or "").strip()
-        # Strip accidental prompt echo if audio was pure silence
-        if text in (init_prompt, "Hello, 今天 we speak English mixed with 中文.", "こんにちは、今天は日本語と中文で話します。"):
-            text = ""
-        elif text.startswith("Hello, 今天 we speak English mixed with") or text.startswith("こんにちは、今天は日本語と中文で話します"):
-            text = ""
+        if use_hybrid:
+            try:
+                with self.gpu_lock:
+                    self.state = "asr"
+                    h_res = self.hybrid_asr.transcribe_16k(audio_np, target_lang)
+            finally:
+                self.state = "idle"
+            text = (h_res.get("text") or "").strip()
+            detected_lang = h_res.get("detectedLang") or h_res.get("mixedDetected") or target_lang or "en"
+            used_backend = f"hybrid-phase26:{h_res.get('route', 'auto')}"
+        else:
+            import mlx_whisper
+
+            # Release warm hybrid worker RAM immediately if user explicitly switched to classic Whisper
+            self.hybrid_asr.shutdown()
+            w_repo = DEFAULT_FALLBACK_WHISPER if is_hybrid_requested(w_model) else w_model
+            if target_lang == "ja":
+                init_prompt = "こんにちは、今天は日本語と中文で話します。"
+            else:
+                init_prompt = "Hello, 今天 we speak English mixed with 中文."
+            try:
+                with self.gpu_lock:
+                    self.state = "asr"
+                    result = mlx_whisper.transcribe(
+                        audio_np,
+                        path_or_hf_repo=w_repo,
+                        initial_prompt=init_prompt,
+                        condition_on_previous_text=False,
+                        temperature=0.0,
+                    )
+                    _clear_mlx_cache()
+            finally:
+                self.state = "idle"
+            text = (result.get("text") or "").strip()
+            if text in (init_prompt, "Hello, 今天 we speak English mixed with 中文.", "こんにちは、今天は日本語と中文で話します。"):
+                text = ""
+            elif text.startswith("Hello, 今天 we speak English mixed with") or text.startswith("こんにちは、今天は日本語と中文で話します"):
+                text = ""
+            raw_segs = result.get("segments") or []
+            detected_lang = result.get("language") or target_lang or "en"
+            used_backend = f"whisper:{w_repo}"
+
+        self.last_asr_backend = used_backend
 
         segs_out: list[dict[str, Any]] = []
         has_zh = False
-        raw_segs = result.get("segments") or []
         if not raw_segs and text:
             raw_segs = [{"start": 0.0, "end": round(len(audio_np) / 16000.0, 2), "text": text}]
 
@@ -275,7 +301,8 @@ class ModelHub:
         return {
             "ok": True,
             "verbatimTranscript": text,
-            "detectedLang": result.get("language") or target_lang or "en",
+            "detectedLang": detected_lang,
+            "asrBackend": used_backend,
             "hasChineseBridge": has_zh or has_chinese_bridge(text, target_lang),
             "segments": segs_out,
             "latencyMs": int((time.time() - t0) * 1000),
@@ -291,6 +318,10 @@ class ModelHub:
     ) -> tuple[str, str, int]:
         from mlx_lm import generate
         from mlx_lm.sample_utils import make_sampler
+
+        if task == "reflection":
+            # 3-State Memory Scheduler: unload warm ASR worker before deep session reflection
+            self.hybrid_asr.shutdown()
 
         with self.gpu_lock:
             self.state = task
@@ -636,16 +667,23 @@ def pcm16_bytes_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> byte
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    mem = _memory_snapshot()
+    w_mem = hub.hybrid_asr.worker_memory_mb()
+    if w_mem:
+        mem["asrWorkerRssMb"] = w_mem.get("rssMb", 0.0)
+        mem["asrWorkerMetalActiveMb"] = w_mem.get("metalActiveMb", 0.0)
     return {
         "running": True,
         "device": str(mx.default_device()),
         "state": hub.state,
         "llmModel": hub.llm_name or DEFAULT_LLM_MODEL,
         "whisperModel": hub.whisper_name,
+        "asrBackend": hub.last_asr_backend,
+        "hybridAsrAvailable": is_hybrid_available(),
         "ttsEngine": tts_engine.status_name(),
         "acousticEngine": "praat-parselmouth",
         "maxContextTokens": MAX_CONTEXT_TOKENS,
-        "memoryMb": _memory_snapshot(),
+        "memoryMb": mem,
     }
 
 

@@ -51,5 +51,32 @@ for fname, min_bytes, url in [
     assert os.path.getsize(fname + ".tmp") >= min_bytes, f"{fname} 完整性校验失败"
     os.replace(fname + ".tmp", fname)
     print(f"  ✅ 下载并校验完成: {fname} ({os.path.getsize(fname)//1048576} MB)")
-print("🎉 全部离线模型下载与完整性校验完成！日常运行将默认使用 HF_HUB_OFFLINE=1 纯离线启动。")
+print("🎉 主环境模型校验完成！正在配置 Phase 2.6 双引擎混说识别环境 (.venv-phase26)...")
 PY
+
+if [ ! -x ".venv-phase26/bin/python" ]; then
+  echo "5/5 创建 Phase 2.6 混说识别独立虚拟环境 (.venv-phase26)..."
+  uv venv --python 3.12 .venv-phase26
+  uv pip install --python .venv-phase26/bin/python "qwen3-asr-mlx>=0.3.0" "funasr-onnx>=0.4.0" "onnxruntime>=1.19" "soundfile>=0.12" "psutil>=6.0" "huggingface-hub>=0.25" "tokenizers>=0.20,<1.0"
+fi
+
+.venv-phase26/bin/python - <<'PY2'
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+p26 = Path("models/phase26")
+p26.mkdir(parents=True, exist_ok=True)
+
+sv_dir = p26 / "sensevoice-small-int8"
+if not (sv_dir / "model_quant.onnx").exists():
+    print("  下载 SenseVoice-Small int8 ONNX 本地权重...")
+    snapshot_download("FunAudioLLM/SenseVoiceSmall-onnx", local_dir=str(sv_dir))
+print("  ✅ SenseVoice-Small int8 已就绪:", sv_dir)
+
+qw_dir = p26 / "qwen3-asr-0.6b-bf16"
+if not (qw_dir / "config.json").exists():
+    print("  下载 Qwen3-ASR-0.6B-bf16 MLX 本地权重...")
+    snapshot_download("mlx-community/Qwen3-ASR-0.6B-bf16", local_dir=str(qw_dir))
+print("  ✅ Qwen3-ASR-0.6B-bf16 已就绪:", qw_dir)
+print("🎉 全部离线模型下载与完整性校验完成！日常运行将默认使用 HF_HUB_OFFLINE=1 纯离线启动。")
+PY2

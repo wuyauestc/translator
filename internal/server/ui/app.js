@@ -1831,7 +1831,17 @@
     $('set-engine').value = cfg.engine || 'auto';
     if ($('set-offline-strict')) $('set-offline-strict').checked = Boolean(cfg.offlineStrict);
     if ($('set-local-llm')) $('set-local-llm').value = cfg.local?.llmModel || 'mlx-community/Qwen3-4B-4bit';
-    if ($('set-local-whisper')) $('set-local-whisper').value = cfg.local?.whisperModel || 'mlx-community/whisper-large-v3-turbo';
+    if ($('set-local-whisper')) {
+      const wVal = cfg.local?.whisperModel || 'hybrid-phase26';
+      const wSel = $('set-local-whisper');
+      if (wSel.tagName === 'SELECT' && !Array.from(wSel.options).some((o) => o.value === wVal)) {
+        const opt = document.createElement('option');
+        opt.value = wVal;
+        opt.textContent = `${wVal}（自定义）`;
+        wSel.appendChild(opt);
+      }
+      wSel.value = wVal;
+    }
     if ($('set-local-url')) $('set-local-url').value = cfg.local?.baseUrl || 'http://127.0.0.1:3891';
     if ($('set-local-voice-en')) $('set-local-voice-en').value = cfg.local?.ttsVoiceEn || 'af_heart';
     syncKeyInputUI('set-gemini-key', 'wrap-clear-gemini-key', 'chk-clear-gemini-key', Boolean(cfg.gemini?.hasKey), 'AIza...');
@@ -1892,7 +1902,7 @@
       local: {
         baseUrl: $('set-local-url')?.value.trim() || 'http://127.0.0.1:3891',
         llmModel: $('set-local-llm')?.value || 'mlx-community/Qwen3-4B-4bit',
-        whisperModel: $('set-local-whisper')?.value.trim() || 'mlx-community/whisper-large-v3-turbo',
+        whisperModel: $('set-local-whisper')?.value.trim() || 'hybrid-phase26',
         ttsVoiceEn: $('set-local-voice-en')?.value || 'af_heart',
         ttsVoiceJa: settings?.local?.ttsVoiceJa || 'jf_alpha',
         autoStart: true
@@ -2094,7 +2104,7 @@
         const mem = st.memoryMb ? `RSS ${st.memoryMb.rssMb}MB / Metal ${st.memoryMb.metalActiveMb}MB` : '';
         if (el) {
           el.style.color = 'var(--green)';
-          el.textContent = `🟢 本机离线引擎在线（${st.device || 'Apple Silicon'}）· LLM: ${st.llmModel} · TTS: ${st.ttsEngine} · 声学: ${st.acousticEngine} · ${mem}`;
+          el.textContent = `🟢 本机离线引擎在线（${st.device || 'Apple Silicon'}）· LLM: ${st.llmModel} · ASR: ${st.asrBackend || st.whisperModel} · TTS: ${st.ttsEngine} · 声学: ${st.acousticEngine} · ${mem}`;
         }
         if (!silent) toast('🟢 本机离线 MLX + Praat 引擎运行正常');
         return true;

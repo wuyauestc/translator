@@ -23,6 +23,7 @@ type LocalStatus struct {
 	State          string         `json:"state,omitempty"`
 	LLMModel       string         `json:"llmModel,omitempty"`
 	WhisperModel   string         `json:"whisperModel,omitempty"`
+	ASRBackend     string         `json:"asrBackend,omitempty"`
 	TTSEngine      string         `json:"ttsEngine,omitempty"`
 	AcousticEngine string         `json:"acousticEngine,omitempty"`
 	MemoryMB       map[string]any `json:"memoryMb,omitempty"`
@@ -53,6 +54,7 @@ type localASRResponse struct {
 	OK                 bool              `json:"ok"`
 	VerbatimTranscript string            `json:"verbatimTranscript"`
 	DetectedLang       string            `json:"detectedLang"`
+	ASRBackend         string            `json:"asrBackend,omitempty"`
 	HasChineseBridge   bool              `json:"hasChineseBridge"`
 	Segments           []localASRSegment `json:"segments"`
 	LatencyMs          int64             `json:"latencyMs"`
@@ -345,7 +347,7 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 		out.AudioAnalyzed = false
 		if hasAudio {
 			out.EvidenceLevel = "L1"
-			out.EvidenceLabel = "L1 本地 Whisper 转写 + 智者表达剖析"
+			out.EvidenceLabel = "L1 本地离线混说转写 + 智者表达剖析"
 		} else {
 			out.EvidenceLevel = "L0"
 			out.EvidenceLabel = "L0 本地文本表达剖析（未做声学评测）"
