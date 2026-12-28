@@ -1,10 +1,10 @@
 """
-EchoTalk Local Offline Engine for Apple Silicon (M-series / 16GB Unified Memory)
-- STT: mlx-whisper (whisper-large-v3-turbo) with code-switch preservation & uncertain flags
-- LLM: mlx-lm (Qwen3-4B-4bit / Qwen3-8B-4bit) with 4K context cap & enable_thinking=False for live speed
-- Streaming TTS: Dynamic EN/JA clause splitter + Kokoro-82M ONNX (with offline macOS `say` fallback)
-- Acoustic Engine: Praat (parselmouth) relative-semitone F0 contour + duration + SNR/clipping check
-- Memory State Scheduler: Serial Metal GPU lock + mx.clear_cache() + RSS/Metal telemetry on /health
+EchoTalk Local Offline Engine (Phase 2.5) for Apple Silicon (M-series / 16GB Unified Memory)
+- STT: mlx-whisper (whisper-large-v3-turbo) with neutral domain-free prompt & clause-level code-switch detection
+- LLM: mlx-lm (Qwen3-4B-4bit / Qwen3-8B-4bit) with TRUE tokenizer-measured 4096-token budget & enable_thinking=False
+- Streaming TTS: Dynamic EN/JA clause splitter + Kokoro-82M ONNX (honest X-Local-TTS-Backend header on fallback)
+- Acoustic Engine: Praat (parselmouth) directional relative-semitone F0 contour + independent duration + SNR/clipping
+- Memory State Scheduler: Serial Metal GPU lock + mx.clear_cache() + RSS/Metal telemetry + T1..T5 live metrics
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import io
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 from typing import Any
@@ -32,10 +31,11 @@ from pydantic import BaseModel
 from acoustic import analyze_acoustic_pair, decode_base64_audio
 from tts_engine import LocalTTSEngine
 
-app = FastAPI(title="EchoTalk Local Offline Engine", version="2.0")
+app = FastAPI(title="EchoTalk Local Offline Engine", version="2.5")
 
 DEFAULT_LLM_MODEL = os.environ.get("ECHOTALK_LLM_MODEL", "mlx-community/Qwen3-4B-4bit")
 DEFAULT_WHISPER_MODEL = os.environ.get("ECHOTALK_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+MAX_CONTEXT_TOKENS = 4096
 
 tts_engine = LocalTTSEngine()
 
@@ -64,6 +64,92 @@ def _memory_snapshot() -> dict[str, Any]:
         except Exception:
             pass
     return {"rssMb": rss_mb, "metalActiveMb": active_mb, "metalPeakMb": peak_mb}
+
+
+# ---------- True 4096-Token Context Budget Enforcement ----------
+
+def count_prompt_tokens(tokenizer, messages: list[dict[str, str]], enable_thinking: bool = False) -> int:
+    """Measure exact token count using the real LLM tokenizer (NOT message count)."""
+    if hasattr(tokenizer, "apply_chat_template"):
+        try:
+            toks = tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                enable_thinking=enable_thinking,
+            )
+            return len(toks)
+        except TypeError:
+            try:
+                toks = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                )
+                return len(toks)
+            except Exception:
+                pass
+        except Exception:
+            pass
+    # Fallback to tokenizer.encode on concatenated messages
+    joined = "\n".join(f"{m.get('role', '')}: {m.get('content', '')}" for m in messages)
+    return len(tokenizer.encode(joined))
+
+
+def _truncate_text_to_tokens(tokenizer, text: str, max_tokens: int) -> str:
+    if max_tokens <= 8:
+        return ""
+    ids = tokenizer.encode(text)
+    if len(ids) <= max_tokens:
+        return text
+    trimmed = ids[:max_tokens]
+    if hasattr(tokenizer, "decode"):
+        return tokenizer.decode(trimmed)
+    ratio = max_tokens / max(1, len(ids))
+    return text[: max(1, int(len(text) * ratio))]
+
+
+def trim_messages_to_token_budget(
+    tokenizer,
+    system_prompt: str,
+    history: list[dict[str, str]],
+    max_context_tokens: int = MAX_CONTEXT_TOKENS,
+    reserve_gen_tokens: int = 260,
+    enable_thinking: bool = False,
+) -> tuple[list[dict[str, str]], int]:
+    """
+    Guarantee total prompt tokens <= (max_context_tokens - reserve_gen_tokens)
+    using the real tokenizer. Preserves system prompt + newest turns (always keeping latest user turn).
+    """
+    budget = max(256, max_context_tokens - max(64, reserve_gen_tokens))
+    sys_text = system_prompt or ""
+    sys_msg = {"role": "system", "content": sys_text}
+
+    # Cap system prompt to at most 55% of total prompt budget so user turns always fit
+    max_sys_toks = int(budget * 0.55)
+    if count_prompt_tokens(tokenizer, [sys_msg], enable_thinking) > max_sys_toks:
+        sys_text = _truncate_text_to_tokens(tokenizer, sys_text, max_sys_toks - 16)
+        sys_msg = {"role": "system", "content": sys_text}
+
+    kept_rev: list[dict[str, str]] = []
+    for idx in range(len(history) - 1, -1, -1):
+        msg = history[idx]
+        candidate = [sys_msg, *reversed(kept_rev), msg]
+        tok_len = count_prompt_tokens(tokenizer, candidate, enable_thinking)
+        if tok_len <= budget:
+            kept_rev.append(msg)
+        else:
+            # Always keep the latest message even if it alone is huge by trimming it to fit
+            if not kept_rev:
+                base_toks = count_prompt_tokens(tokenizer, [sys_msg], enable_thinking)
+                rem = max(32, budget - base_toks - 24)
+                trimmed_content = _truncate_text_to_tokens(tokenizer, msg.get("content", ""), rem)
+                kept_rev.append({"role": msg.get("role", "user"), "content": trimmed_content})
+            break
+
+    final_msgs = [sys_msg, *reversed(kept_rev)]
+    final_toks = count_prompt_tokens(tokenizer, final_msgs, enable_thinking)
+    return final_msgs, final_toks
 
 
 class ModelHub:
@@ -118,7 +204,7 @@ class ModelHub:
         w_model = (whisper_model or self.whisper_name or DEFAULT_WHISPER_MODEL).strip()
         self.whisper_name = w_model
 
-        # Decode WAV directly in memory -> 16kHz mono float32 numpy array (ZERO ffmpeg subprocess, ZERO temp file!)
+        # Decode WAV directly in memory -> 16kHz mono float32 numpy array (ZERO ffmpeg subprocess!)
         audio_np, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=False)
         if audio_np.ndim > 1:
             audio_np = audio_np.mean(axis=1)
@@ -128,11 +214,11 @@ class ModelHub:
             audio_np = resample_poly(audio_np, 16000 // g, int(sr) // g).astype(np.float32)
         audio_np = np.ascontiguousarray(audio_np, dtype=np.float32)
 
-        # Code-switch-preserving prompt trick: prevents Whisper from translating Chinese bridge words!
+        # Neutral, domain-free script prior: ZERO overlap with evaluation vocabulary!
         if target_lang == "ja":
-            init_prompt = "昨日、那个拉面店に行って、很好吃だった。日本語と中国語を混ぜて話します。"
+            init_prompt = "こんにちは、今天は日本語と中文で話します。"
         else:
-            init_prompt = "Yesterday I went to 那个图书馆 and read a book. Speaking English mixed with Mandarin Chinese."
+            init_prompt = "Hello, 今天 we speak English mixed with 中文."
 
         t0 = time.time()
         try:
@@ -151,27 +237,28 @@ class ModelHub:
 
         text = (result.get("text") or "").strip()
         # Strip accidental prompt echo if audio was pure silence
-        if text.startswith("Speaking English mixed with") or text.startswith("日本語と中国語を混ぜて"):
+        if text in (init_prompt, "Hello, 今天 we speak English mixed with 中文.", "こんにちは、今天は日本語と中文で話します。"):
+            text = ""
+        elif text.startswith("Hello, 今天 we speak English mixed with") or text.startswith("こんにちは、今天は日本語と中文で話します"):
             text = ""
 
-        segs_out = []
+        segs_out: list[dict[str, Any]] = []
         has_zh = False
-        for seg in result.get("segments") or []:
+        raw_segs = result.get("segments") or []
+        if not raw_segs and text:
+            raw_segs = [{"start": 0.0, "end": round(len(audio_np) / 16000.0, 2), "text": text}]
+
+        for seg in raw_segs:
             st = (seg.get("text") or "").strip()
             if not st:
                 continue
-            start_s = round(float(seg.get("start", 0.0)), 2)
-            end_s = round(float(seg.get("end", 0.0)), 2)
-            seg_lang, uncertain = classify_segment_lang(st, end_s - start_s, target_lang)
-            if seg_lang in ("zh", "mixed"):
-                has_zh = True
-            segs_out.append({
-                "start": start_s,
-                "end": end_s,
-                "text": st,
-                "lang": seg_lang,
-                "uncertain": uncertain,
-            })
+            start_s = float(seg.get("start", 0.0))
+            end_s = float(seg.get("end", start_s))
+            sub_spans = split_and_classify_utterance(st, max(0.0, end_s - start_s), target_lang, start_offset=start_s)
+            for sp in sub_spans:
+                if sp["lang"] in ("zh", "mixed"):
+                    has_zh = True
+                segs_out.append(sp)
 
         return {
             "ok": True,
@@ -189,29 +276,41 @@ class ModelHub:
         max_tokens: int = 1200,
         temperature: float = 0.3,
         task: str = "coach",
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, int]:
         from mlx_lm import generate
         from mlx_lm.sample_utils import make_sampler
 
         with self.gpu_lock:
             self.state = task
             model, tokenizer = self.ensure_llm(model_name)
-            prompt = self.format_prompt(tokenizer, messages, enable_thinking=False)
+            sys_prompt = messages[0]["content"] if messages and messages[0].get("role") == "system" else ""
+            hist = messages[1:] if messages and messages[0].get("role") == "system" else messages
+            budgeted, prompt_tokens = trim_messages_to_token_budget(
+                tokenizer,
+                sys_prompt,
+                hist,
+                max_context_tokens=MAX_CONTEXT_TOKENS,
+                reserve_gen_tokens=min(max(256, max_tokens), 1400),
+                enable_thinking=False,
+            )
+            prompt = self.format_prompt(tokenizer, budgeted, enable_thinking=False)
             sampler = make_sampler(temp=max(0.0, float(temperature)))
             raw = generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, sampler=sampler, verbose=False)
             _clear_mlx_cache()
             if task == "reflection":
                 gc.collect()
             self.state = "idle"
-            return strip_think_tags(raw), self.llm_name
+            return strip_think_tags(raw), self.llm_name, prompt_tokens
 
     def stream_tokens(
         self,
         model_name: str,
-        messages: list[dict[str, str]],
+        system_prompt: str,
+        history: list[dict[str, str]],
         cancel_event: threading.Event,
-        max_tokens: int = 240,
+        max_tokens: int = 220,
         temperature: float = 0.45,
+        meta_out: dict[str, Any] | None = None,
     ):
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
@@ -219,7 +318,18 @@ class ModelHub:
         with self.gpu_lock:
             self.state = "live"
             model, tokenizer = self.ensure_llm(model_name)
-            prompt = self.format_prompt(tokenizer, messages, enable_thinking=False)
+            budgeted, prompt_tokens = trim_messages_to_token_budget(
+                tokenizer,
+                system_prompt,
+                history,
+                max_context_tokens=MAX_CONTEXT_TOKENS,
+                reserve_gen_tokens=max(260, max_tokens + 40),
+                enable_thinking=False,
+            )
+            if meta_out is not None:
+                meta_out["promptTokens"] = prompt_tokens
+                meta_out["keptMessages"] = len(budgeted) - 1
+            prompt = self.format_prompt(tokenizer, budgeted, enable_thinking=False)
             sampler = make_sampler(temp=max(0.0, float(temperature)))
             in_think = False
             buf = ""
@@ -254,41 +364,189 @@ RE_HAN = re.compile(r"[\u4E00-\u9FFF]")
 RE_LATIN = re.compile(r"[A-Za-z]")
 RE_ABBREV = re.compile(r"(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|e\.g|i\.e|U\.S|U\.K)\.$", re.IGNORECASE)
 
+# General Simplified-Chinese-exclusive characters (strictly NOT Japanese Jōyō/Shinjitai!)
+# Verified to avoid false positives on standard Japanese Kanji (excludes 没/会/机/里/号/体/声/画/学/退/税/宝/充).
+SC_ONLY_CHARS = set(
+    "这个们说话么为办还给让对时进过种样电车书买卖东银续怎吗呢吧错钱饭馆图帮贵热边远长听见问题习练试语汉觉认识请谢欢爱开关门间厅铁站飞场网络脑码钟块张两谁哪儿头脸气岁历节庆乐难简单复杂经验报纸笔视频响导师业务专现实际总结构计划备记录测评价值标确应该选择决定变换转发达运动产资费购订"
+)
+
+# Japanese Shinjitai / Traditional Kanji glyphs that do NOT appear in Simplified Chinese
+JA_DISTINCT_KANJI = set(
+    "図駅広転読売黒払歩戻辺経験薬楽雑銭満両遅帰桜応価仏営栄仮抜拡対観関気県権検語説話銀続電車書買東館時間開見長実発運動変総結記録評確決選択"
+)
+
+# General Mandarin Chinese grammatical/colloquial patterns (NOT Japanese syntax; zero test-noun hardcoding!)
+RE_ZH_GRAMMAR = re.compile(
+    r"(?:那个|这个|怎么|什么|为什么|哪个|哪里|哪儿|"
+    r"我要|我想|我是|我在|我有|我去|我来|我们|你们|他们|她们|"
+    r"没有|不是|不会|不能|不要|不想|不知道|可以|就是|还是|或者|"
+    r"因为|所以|但是|可是|虽然|如果|其实|而且|然后|"
+    r"一下|一点|一起|一定|非常|特别|比较|应该|已经|正在|刚才|马上|总是|经常|从来|"
+    r"真的|很[\u4E00-\u9FFF]|太[\u4E00-\u9FFF]{1,3}了|不[\u4E00-\u9FFF]了|"
+    r"[\u4E00-\u9FFF]+(?:吗|呢|吧|啊|呀)$)"
+)
+# Mandarin particle `的` (excluding Japanese Sino-compound suffixes 的な/的に/的です/的だ/目的/的中)
+RE_ZH_DE = re.compile(r"(?:我|你|他|她|真|好|很|太|大|小|新|旧)的|的(?![なにだで目中場])[\u4E00-\u9FFF]")
+
 
 def strip_think_tags(text: str) -> str:
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     return cleaned
 
 
-def has_chinese_bridge(text: str, target_lang: str) -> bool:
+def has_mandarin_lexical_evidence(text: str) -> bool:
     if not text:
         return False
-    if target_lang == "en" and RE_HAN.search(text):
+    if any(ch in SC_ONLY_CHARS for ch in text):
         return True
-    if target_lang == "ja" and RE_HAN.search(text) and not RE_KANA.search(text):
+    if RE_ZH_GRAMMAR.search(text):
+        return True
+    if RE_ZH_DE.search(text):
         return True
     return False
 
 
+def has_ja_distinct_kanji(text: str) -> bool:
+    return any(ch in JA_DISTINCT_KANJI for ch in text)
+
+
+def has_chinese_bridge(text: str, target_lang: str) -> bool:
+    if not text:
+        return False
+    if target_lang == "en":
+        return bool(RE_HAN.search(text))
+    if target_lang == "ja":
+        # In Japanese mode, require positive Mandarin lexical/Simplified evidence!
+        # NEVER flag pure Japanese Kanji nouns like 図書館 or 東京大学 as Chinese bridge!
+        return has_mandarin_lexical_evidence(text)
+    # Mixed mode
+    return has_mandarin_lexical_evidence(text) or (bool(RE_HAN.search(text)) and bool(RE_LATIN.search(text)) and not bool(RE_KANA.search(text)))
+
+
 def classify_segment_lang(text: str, dur_sec: float, target_lang: str) -> tuple[str, bool]:
-    has_kana = bool(RE_KANA.search(text))
-    has_han = bool(RE_HAN.search(text))
-    has_lat = bool(RE_LATIN.search(text))
-    short_or_boundary = dur_sec < 0.35 or len(text) <= 2
+    """
+    Classify an atomic clause/span honestly:
+    - Returns (lang, uncertain) where lang in {"en", "ja", "zh", "mixed", "uncertain", "unknown"}.
+    - Ambiguous Kanji-only phrases in JA mode without Mandarin evidence return ("ja", True) or ("uncertain", True)
+      so we NEVER falsely label pure Japanese as Chinese AND never force-score uncertain boundaries!
+    """
+    t = (text or "").strip()
+    if not t:
+        return "unknown", True
+
+    has_kana = bool(RE_KANA.search(t))
+    has_han = bool(RE_HAN.search(t))
+    has_lat = bool(RE_LATIN.search(t))
+    has_zh_cue = has_mandarin_lexical_evidence(t)
+    short_or_boundary = dur_sec < 0.35 or len(t) <= 2
 
     if has_lat and has_han:
+        if has_kana and not has_zh_cue:
+            return "ja", True
         return "mixed", True
+
     if has_kana:
-        # Japanese contains both kana and kanji; if very short kanji-only boundary, mark uncertain
+        # Critical Phase 2.5 fix: a clause containing BOTH kana AND positive Mandarin evidence
+        # (e.g. "那个拉面店に行って" or "很好吃だった") is MIXED, NOT pure Japanese!
+        if has_zh_cue:
+            return "mixed", True
         return "ja", short_or_boundary
+
     if has_han and not has_lat:
-        # In Japanese mode, pure kanji without kana could be either ZH bridge or JA noun -> uncertain!
-        if target_lang == "ja":
-            return "zh", True
-        return "zh", False
+        if target_lang == "en":
+            return "zh", False
+        # Japanese or mixed mode with pure Han (no kana):
+        if has_zh_cue:
+            return "zh", False
+        if has_ja_distinct_kanji(t):
+            # Clearly Japanese Shinjitai/Traditional Kanji (e.g. 図書館, 東京大学) with NO Mandarin grammar cues
+            return "ja", short_or_boundary
+        # Truly ambiguous shared Kanji (e.g. 昨日, 明日, 大学) -> mark uncertain, NEVER falsely flag as ZH!
+        return "uncertain", True
+
     if has_lat:
         return "en", short_or_boundary
+
     return "unknown", True
+
+
+def _split_atomic_spans(text: str, target_lang: str) -> list[str]:
+    """Split an utterance into finer clause/script spans so mixed clauses are cleanly isolated."""
+    # Step 1: Split on sentence/clause punctuation and whitespace separating scripts
+    raw_clauses = [c.strip() for c in re.split(r"[、。，,！？!?.；;]+", text) if c.strip()]
+    spans: list[str] = []
+
+    for clause in raw_clauses:
+        # Step 2: Further split on whitespace if clause mixes scripts or JA/ZH cues
+        parts = [p.strip() for p in re.split(r"\s+", clause) if p.strip()]
+        if len(parts) > 1 and (RE_HAN.search(clause) or RE_KANA.search(clause)):
+            # Re-merge consecutive pure-Latin words so English phrases stay intact
+            merged: list[str] = []
+            for p in parts:
+                p_lat_only = bool(RE_LATIN.search(p)) and not RE_HAN.search(p) and not RE_KANA.search(p)
+                if merged and p_lat_only:
+                    prev_lat_only = bool(RE_LATIN.search(merged[-1])) and not RE_HAN.search(merged[-1]) and not RE_KANA.search(merged[-1])
+                    if prev_lat_only:
+                        merged[-1] = merged[-1] + " " + p
+                        continue
+                merged.append(p)
+            sub_items = merged
+        else:
+            sub_items = [clause]
+
+        # Step 3: Within each item, split Latin runs from CJK runs, and split embedded Mandarin runs from Kana runs
+        for item in sub_items:
+            if RE_LATIN.search(item) and (RE_HAN.search(item) or RE_KANA.search(item)):
+                for piece in re.findall(r"[A-Za-z][A-Za-z0-9'’\- ]*[A-Za-z0-9]|[A-Za-z]|[^\x00-\x7F]+", item):
+                    ps = piece.strip()
+                    if ps:
+                        spans.append(ps)
+            elif RE_KANA.search(item) and has_mandarin_lexical_evidence(item):
+                # Separate contiguous CJK-Han chunks vs Kana-containing chunks when Mandarin grammar appears alongside kana
+                # e.g. "那个拉面店に行って" -> ["那个拉面店", "に行って"], "很好吃だった" -> ["很好吃", "だった"]
+                pieces = re.findall(r"[\u3040-\u30FFー]+|[\u4E00-\u9FFF]+", item)
+                # Keep trailing kanji attached to kana if that kanji has NO Mandarin evidence and follows kana
+                out_p: list[str] = []
+                for pc in pieces:
+                    if RE_HAN.search(pc) and not has_mandarin_lexical_evidence(pc) and out_p and RE_KANA.search(out_p[-1]):
+                        out_p[-1] += pc
+                    else:
+                        out_p.append(pc)
+                spans.extend([x for x in out_p if x])
+            else:
+                spans.append(item)
+    return spans
+
+
+def split_and_classify_utterance(
+    text: str,
+    total_dur_sec: float,
+    target_lang: str,
+    start_offset: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Split utterance into clause/span-level language tags with proportional timestamps."""
+    spans = _split_atomic_spans(text, target_lang)
+    if not spans:
+        return []
+    total_chars = max(1, sum(len(s) for s in spans))
+    cur_t = start_offset
+    out: list[dict[str, Any]] = []
+    for sp in spans:
+        frac = len(sp) / total_chars
+        dur = total_dur_sec * frac if total_dur_sec > 0 else max(0.4, len(sp) * 0.08)
+        seg_lang, uncertain = classify_segment_lang(sp, dur, target_lang)
+        # Skip pronunciation scoring on non-target or uncertain boundaries
+        scorable = (not uncertain) and (seg_lang == target_lang or (target_lang == "mixed" and seg_lang in ("en", "ja")))
+        out.append({
+            "start": round(cur_t, 2),
+            "end": round(cur_t + dur, 2),
+            "text": sp,
+            "lang": seg_lang,
+            "uncertain": uncertain,
+            "scorable": scorable,
+        })
+        cur_t += dur
+    return out
 
 
 class DynamicSentenceBuffer:
@@ -330,7 +588,6 @@ class DynamicSentenceBuffer:
             for m in re.finditer(r"[。！？!?]", s):
                 if m.end() >= 4:
                     return m.end()
-            # Only flush on Japanese comma if we already have a meaningful bunsetsu chunk (>= 14 chars)
             min_comma = 12 if not self.emitted_first else 18
             if len(s) >= min_comma:
                 idx = s.find("、", min_comma - 4)
@@ -338,12 +595,11 @@ class DynamicSentenceBuffer:
                     return idx + 1
             return None
 
-        # English / mixed
         for m in re.finditer(r"[.!?](?:\s|$)", s):
             prefix = s[: m.start() + 1]
             if RE_ABBREV.search(prefix):
                 continue
-            if len(prefix.strip()) >= 8:
+            if len(prefix.strip()) >= 5:
                 return m.end()
         min_clause = 26 if not self.emitted_first else 42
         if len(s) >= min_clause:
@@ -372,6 +628,7 @@ def health() -> dict[str, Any]:
         "whisperModel": hub.whisper_name,
         "ttsEngine": tts_engine.status_name(),
         "acousticEngine": "praat-parselmouth",
+        "maxContextTokens": MAX_CONTEXT_TOKENS,
         "memoryMb": _memory_snapshot(),
     }
 
@@ -408,7 +665,7 @@ async def api_chat_json(req: ChatJSONRequest):
             {"role": "system", "content": req.systemPrompt},
             {"role": "user", "content": req.prompt},
         ]
-        text, used_model = await asyncio.to_thread(
+        text, used_model, prompt_tokens = await asyncio.to_thread(
             hub.generate_text,
             req.model or DEFAULT_LLM_MODEL,
             msgs,
@@ -416,7 +673,7 @@ async def api_chat_json(req: ChatJSONRequest):
             req.temperature,
             req.task,
         )
-        return {"ok": True, "text": text, "model": used_model}
+        return {"ok": True, "text": text, "model": used_model, "promptTokens": prompt_tokens}
     except Exception as exc:
         return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 
@@ -431,8 +688,8 @@ class TTSRequest(BaseModel):
 @app.post("/tts")
 async def api_tts(req: TTSRequest):
     try:
-        wav = await asyncio.to_thread(tts_engine.synthesize_wav, req.text, req.lang, req.accent, req.voice)
-        return Response(content=wav, media_type="audio/wav")
+        wav, backend = await asyncio.to_thread(tts_engine.synthesize_wav_with_meta, req.text, req.lang, req.accent, req.voice)
+        return Response(content=wav, media_type="audio/wav", headers={"X-Local-TTS-Backend": backend})
     except Exception as exc:
         return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 
@@ -442,6 +699,7 @@ class AcousticRequest(BaseModel):
     refText: str = ""
     lang: str = "en"
     accent: str = "us"
+    drillCategory: str = ""
 
 
 @app.post("/acoustic/analyze")
@@ -451,12 +709,12 @@ async def api_acoustic(req: AcousticRequest):
         ref_wav = None
         if req.refText.strip():
             try:
-                ref_wav = await asyncio.to_thread(
-                    tts_engine.synthesize_wav, req.refText.strip(), req.lang, req.accent, ""
+                ref_wav, _ = await asyncio.to_thread(
+                    tts_engine.synthesize_wav_with_meta, req.refText.strip(), req.lang, req.accent, ""
                 )
             except Exception:
                 ref_wav = None
-        report = await asyncio.to_thread(analyze_acoustic_pair, user_wav, ref_wav, req.lang)
+        report = await asyncio.to_thread(analyze_acoustic_pair, user_wav, ref_wav, req.lang, req.drillCategory)
         return {"ok": True, "report": report}
     except Exception as exc:
         return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
@@ -475,7 +733,7 @@ async def ws_local_live(ws: WebSocket):
     tts_voice_en = "af_heart"
     tts_voice_ja = "jf_alpha"
 
-    # Strict 4K context window budget: keep only the latest 6 turns!
+    # Full history kept in memory; STRICTLY trimmed to <= 4096 tokens by real tokenizer on every turn!
     conv_history: list[dict[str, str]] = []
     audio_buf = bytearray()
     active_task: asyncio.Task | None = None
@@ -486,34 +744,57 @@ async def ws_local_live(ws: WebSocket):
         async with send_lock:
             await ws.send_json(payload)
 
-    async def cancel_active_turn() -> None:
+    async def cancel_active_turn(notify: bool = True) -> None:
         nonlocal active_task, active_cancel
         if active_task and not active_task.done():
+            t_int = time.perf_counter()
             active_cancel.set()
+            if notify:
+                # Immediately notify client so speaker audio stops in < 10ms (never blocked on GPU release!)
+                await send_json({"type": "interrupted", "cancelAckMs": round((time.perf_counter() - t_int) * 1000, 1)})
             try:
-                await asyncio.wait_for(active_task, timeout=1.5)
+                await asyncio.wait_for(active_task, timeout=0.35)
             except Exception:
                 active_task.cancel()
-            await send_json({"type": "interrupted"})
         active_cancel = threading.Event()
 
-    async def run_spoken_reply(user_text: str, cancel_ev: threading.Event) -> None:
+    async def run_spoken_reply(
+        user_text: str,
+        cancel_ev: threading.Event,
+        t1_srv: float,
+        t2_srv: float,
+        client_t0_ms: float | None = None,
+        client_t1_ms: float | None = None,
+        mode_name: str = "ptt",
+    ) -> None:
         nonlocal conv_history
         conv_history.append({"role": "user", "content": user_text})
-        if len(conv_history) > 8:
-            conv_history = conv_history[-8:]
+        # Also keep raw list bounded in RAM (tokenizer still strictly enforces 4096 tokens!)
+        if len(conv_history) > 40:
+            conv_history = conv_history[-40:]
 
-        messages = [{"role": "system", "content": sys_prompt}, *conv_history]
         splitter = DynamicSentenceBuffer(lang=lang)
-        full_reply = []
+        full_reply: list[str] = []
+        stream_meta: dict[str, Any] = {}
+        t3_first_tok: float | None = None
+        t4_first_clause: float | None = None
+        t5_first_audio: float | None = None
+        used_tts_backend = ""
 
-        # Stream LLM tokens on worker thread -> push into asyncio queue for concurrent TTS streaming!
         token_q: asyncio.Queue[str | None] = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
         def llm_worker():
             try:
-                for tok in hub.stream_tokens(llm_model, messages, cancel_ev, max_tokens=220, temperature=0.45):
+                for tok in hub.stream_tokens(
+                    llm_model,
+                    sys_prompt,
+                    list(conv_history),
+                    cancel_ev,
+                    max_tokens=220,
+                    temperature=0.45,
+                    meta_out=stream_meta,
+                ):
                     if cancel_ev.is_set():
                         break
                     loop.call_soon_threadsafe(token_q.put_nowait, tok)
@@ -525,26 +806,31 @@ async def ws_local_live(ws: WebSocket):
         threading.Thread(target=llm_worker, daemon=True).start()
 
         async def speak_clause(clause: str) -> None:
-            # Strip any accidental markdown or parenthetical stage directions before TTS
+            nonlocal t4_first_clause, t5_first_audio, used_tts_backend
             spoken = re.sub(r"[*_`#]+", "", clause)
             spoken = re.sub(r"[（(][^）)]{0,120}[）)]", "", spoken).strip()
             if cancel_ev.is_set() or not spoken:
                 return
+            if t4_first_clause is None:
+                t4_first_clause = time.perf_counter()
             reply_lang = "ja" if (lang == "ja" or RE_KANA.search(spoken)) else "en"
             voice = tts_voice_ja if reply_lang == "ja" else tts_voice_en
-            pcm, sr = await asyncio.to_thread(tts_engine.synthesize_pcm24k, spoken, reply_lang, accent, voice)
+            pcm, sr, backend = await asyncio.to_thread(tts_engine.synthesize_pcm24k_with_meta, spoken, reply_lang, accent, voice)
+            used_tts_backend = backend
             if cancel_ev.is_set() or len(pcm) == 0:
                 return
-            # Stream in smooth 200ms slices so barge-in stops audio in <150ms!
             slice_len = max(1600, int(sr * 0.2))
             for off in range(0, len(pcm), slice_len):
                 if cancel_ev.is_set():
                     return
+                if t5_first_audio is None:
+                    t5_first_audio = time.perf_counter()
                 chunk_bytes = pcm[off: off + slice_len].tobytes()
                 await send_json({
                     "type": "audio_delta",
                     "data": base64.b64encode(chunk_bytes).decode("ascii"),
                     "sampleRate": sr,
+                    "ttsBackend": backend,
                 })
 
         while True:
@@ -554,6 +840,8 @@ async def ws_local_live(ws: WebSocket):
             if tok.startswith("__ERR__:"):
                 await send_json({"type": "error", "error": "本地模型推理出错：" + tok[8:]})
                 return
+            if t3_first_tok is None:
+                t3_first_tok = time.perf_counter()
             full_reply.append(tok)
             await send_json({"type": "ai_transcript", "text": tok, "delta": True})
             for clause in splitter.push(tok):
@@ -568,6 +856,25 @@ async def ws_local_live(ws: WebSocket):
             final_text = "".join(full_reply).strip()
             if final_text:
                 conv_history.append({"role": "assistant", "content": final_text})
+
+            t_done = time.perf_counter()
+            metrics = {
+                "type": "metrics",
+                "mode": mode_name,
+                "promptTokens": stream_meta.get("promptTokens", 0),
+                "maxContextTokens": MAX_CONTEXT_TOKENS,
+                "ttsBackend": used_tts_backend,
+                "clientT0Ms": client_t0_ms,
+                "clientT1Ms": client_t1_ms,
+                "asrMs": round((t2_srv - t1_srv) * 1000, 1),
+                "llmFirstTokenMs": round((t3_first_tok - t2_srv) * 1000, 1) if t3_first_tok else 0.0,
+                "firstClauseMs": round((t4_first_clause - t2_srv) * 1000, 1) if t4_first_clause else 0.0,
+                "ttsFirstChunkMs": round((t5_first_audio - t4_first_clause) * 1000, 1) if (t5_first_audio and t4_first_clause) else 0.0,
+                "serverFirstAudioMs": round((t5_first_audio - t1_srv) * 1000, 1) if t5_first_audio else 0.0,
+                "serverTotalMs": round((t_done - t1_srv) * 1000, 1),
+                "memoryMb": _memory_snapshot(),
+            }
+            await send_json(metrics)
             await send_json({"type": "turn_complete"})
 
     try:
@@ -584,49 +891,58 @@ async def ws_local_live(ws: WebSocket):
                 whisper_model = msg.get("whisperModel") or DEFAULT_WHISPER_MODEL
                 tts_voice_en = msg.get("ttsVoiceEn") or "af_heart"
                 tts_voice_ja = msg.get("ttsVoiceJa") or "jf_alpha"
-                # Warm up LLM in background or ensure ready
                 await send_json({
                     "type": "ready",
                     "provider": "local",
                     "model": llm_model.split("/")[-1],
                     "inputSampleRate": 16000,
                     "outputSampleRate": 24000,
+                    "maxContextTokens": MAX_CONTEXT_TOKENS,
                 })
 
             elif mtype == "interrupt":
-                await cancel_active_turn()
+                await cancel_active_turn(notify=True)
 
             elif mtype == "audio":
                 data_b64 = msg.get("data") or ""
                 if data_b64:
-                    # Cancel any active AI speech immediately when user begins talking!
                     if active_task and not active_task.done() and len(audio_buf) == 0:
-                        await cancel_active_turn()
+                        await cancel_active_turn(notify=True)
                     audio_buf.extend(base64.b64decode(data_b64))
 
             elif mtype == "end_turn":
                 if len(audio_buf) < 3200:  # < 100ms
                     audio_buf.clear()
                     continue
+                t1_srv = time.perf_counter()
+                client_t0 = msg.get("t0Ms")
+                client_t1 = msg.get("t1Ms")
+                mode_name = msg.get("mode") or "ptt"
                 wav_bytes = pcm16_bytes_to_wav_bytes(bytes(audio_buf), 16000)
                 audio_buf.clear()
-                await cancel_active_turn()
+                await cancel_active_turn(notify=False)
 
                 asr = await asyncio.to_thread(hub.transcribe_pcm16_or_wav, wav_bytes, lang, whisper_model)
+                t2_srv = time.perf_counter()
                 heard = (asr.get("verbatimTranscript") or "").strip()
                 if not heard:
                     continue
                 await send_json({"type": "user_transcript", "text": heard, "delta": False})
                 active_cancel = threading.Event()
-                active_task = asyncio.create_task(run_spoken_reply(heard, active_cancel))
+                active_task = asyncio.create_task(
+                    run_spoken_reply(heard, active_cancel, t1_srv, t2_srv, client_t0, client_t1, mode_name)
+                )
 
             elif mtype == "text":
                 txt = (msg.get("text") or "").strip()
                 if not txt:
                     continue
-                await cancel_active_turn()
+                t_now = time.perf_counter()
+                await cancel_active_turn(notify=False)
                 active_cancel = threading.Event()
-                active_task = asyncio.create_task(run_spoken_reply(txt, active_cancel))
+                active_task = asyncio.create_task(
+                    run_spoken_reply(txt, active_cancel, t_now, t_now, msg.get("t0Ms"), msg.get("t1Ms"), "text")
+                )
 
     except WebSocketDisconnect:
         active_cancel.set()

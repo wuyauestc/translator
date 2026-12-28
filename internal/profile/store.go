@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -12,42 +13,45 @@ import (
 )
 
 // PronunciationSkill tracks an evidence-backed pronunciation target separately per language.
-// Only skills backed by L2+ audio evidence and repeated confirmation are promoted into mentor memory.
+// Only skills backed by L2+ real audio or server-verified L3 prosody evidence are stored.
 type PronunciationSkill struct {
-	ID                   string   `json:"id"`
-	Lang                 string   `json:"lang"` // en | ja
-	Skill                string   `json:"skill"`
-	Target               string   `json:"target"` // e.g. /θ/, 長音, 促音, 重音
-	ObservedIssue        string   `json:"observedIssue"`
-	Opportunities        int      `json:"opportunities"`
-	SuspectedErrors      int      `json:"suspectedErrors"`
-	ConfirmedSessions    int      `json:"confirmedSessions"`
-	LastSessionKey       string   `json:"lastSessionKey,omitempty"`
-	Confidence           float64  `json:"confidence"`
-	EvidenceLevel        string   `json:"evidenceLevel"` // L2 | L3 | L4
-	Status               string   `json:"status"`        // watching | practicing | improving | mastered
-	Examples             []string `json:"examples"`
-	UpdatedAt            int64    `json:"updatedAt"`
+	ID                string   `json:"id"`
+	Lang              string   `json:"lang"` // en | ja
+	Skill             string   `json:"skill"`
+	Target            string   `json:"target"`
+	ObservedIssue     string   `json:"observedIssue"`
+	Opportunities     int      `json:"opportunities"`
+	SuspectedErrors   int      `json:"suspectedErrors"`
+	ConfirmedSessions int      `json:"confirmedSessions"`
+	LastSessionKey    string   `json:"lastSessionKey,omitempty"`
+	LastEvalID        string   `json:"lastEvalId,omitempty"`
+	Confidence        float64  `json:"confidence"`
+	EvidenceLevel     string   `json:"evidenceLevel"` // L2 | L3 | L4
+	Status            string   `json:"status"`        // watching | practicing | improving | mastered
+	SuspectLegacy     bool     `json:"suspectLegacy,omitempty"`
+	Examples          []string `json:"examples"`
+	UpdatedAt         int64    `json:"updatedAt"`
 }
 
-// CodeSwitchTarget tracks a Chinese bridge expression the learner fell back to,
-// powering Reformulation (主动重述) and Spaced Retrieval (延迟复现).
+// CodeSwitchTarget tracks a Chinese bridge expression through real spaced retrieval stages:
+// new -> reformulated -> short_term_recalled -> cross_session_recalled -> mastered
 type CodeSwitchTarget struct {
-	ID             string `json:"id"`
-	Lang           string `json:"lang"` // en | ja
-	ChineseCue     string `json:"chineseCue"`
-	Target         string `json:"target"`
-	Reading        string `json:"reading"`
-	Explanation    string `json:"explanation"`
-	Stage          string `json:"stage"` // new | reformulated | recalled | mastered
-	Exposures      int    `json:"exposures"`
-	AutonomousUses int    `json:"autonomousUses"`
-	NextDueAt      int64  `json:"nextDueAt"`
-	CreatedAt      int64  `json:"createdAt"`
-	UpdatedAt      int64  `json:"updatedAt"`
+	ID                  string `json:"id"`
+	Lang                string `json:"lang"` // en | ja
+	ChineseCue          string `json:"chineseCue"`
+	Target              string `json:"target"`
+	Reading             string `json:"reading"`
+	Explanation         string `json:"explanation"`
+	Stage               string `json:"stage"` // new | reformulated | short_term_recalled | cross_session_recalled | mastered
+	Exposures           int    `json:"exposures"`
+	AutonomousUses      int    `json:"autonomousUses"`
+	DistinctSessions    int    `json:"distinctSessions"`
+	LastRecallSessionID string `json:"lastRecallSessionId,omitempty"`
+	NextDueAt           int64  `json:"nextDueAt"`
+	CreatedAt           int64  `json:"createdAt"`
+	UpdatedAt           int64  `json:"updatedAt"`
 }
 
-// PhrasingHabit tracks recurring structural / phrasing patterns per language.
 type PhrasingHabit struct {
 	ID            string `json:"id"`
 	Lang          string `json:"lang"` // en | ja
@@ -58,11 +62,13 @@ type PhrasingHabit struct {
 }
 
 type DrillStats struct {
-	TotalSessions  int   `json:"totalSessions"`
-	ListeningTotal int   `json:"listeningTotal"`
-	ListeningRight int   `json:"listeningRight"`
-	SpeakingPassed int   `json:"speakingPassed"`
-	LastDrillAt    int64 `json:"lastDrillAt"`
+	TotalListeningSessions int   `json:"totalListeningSessions"`
+	TotalSpeakingSessions  int   `json:"totalSpeakingSessions"`
+	ListeningTotal         int   `json:"listeningTotal"`
+	ListeningRight         int   `json:"listeningRight"`
+	SpeakingClear          int   `json:"speakingClear"`
+	SpeakingReview         int   `json:"speakingReview"`
+	LastDrillAt            int64 `json:"lastDrillAt"`
 }
 
 type Data struct {
@@ -70,12 +76,15 @@ type Data struct {
 	CodeSwitchTargets   []CodeSwitchTarget   `json:"codeSwitchTargets"`
 	PhrasingHabits      []PhrasingHabit      `json:"phrasingHabits"`
 	DrillStats          DrillStats           `json:"drillStats"`
+	ProcessedEvalIDs    []string             `json:"processedEvalIds,omitempty"`
 }
 
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	data Data
+	mu          sync.RWMutex
+	path        string
+	data        Data
+	evalIDIndex map[string]bool
+	nowFn       func() time.Time // injectable for deterministic unit testing!
 }
 
 func NewStore(dataDir string) (*Store, error) {
@@ -88,7 +97,10 @@ func NewStore(dataDir string) (*Store, error) {
 			PronunciationSkills: []PronunciationSkill{},
 			CodeSwitchTargets:   []CodeSwitchTarget{},
 			PhrasingHabits:      []PhrasingHabit{},
+			ProcessedEvalIDs:    []string{},
 		},
+		evalIDIndex: map[string]bool{},
+		nowFn:       time.Now,
 	}
 	_ = s.load()
 	return s, nil
@@ -112,6 +124,20 @@ func (s *Store) load() error {
 	if d.PhrasingHabits == nil {
 		d.PhrasingHabits = []PhrasingHabit{}
 	}
+	if d.ProcessedEvalIDs == nil {
+		d.ProcessedEvalIDs = []string{}
+	}
+	s.evalIDIndex = map[string]bool{}
+	for _, id := range d.ProcessedEvalIDs {
+		s.evalIDIndex[id] = true
+	}
+	// Preserve old records, but transparently flag suspect unverified legacy L3 drill records for user review!
+	for i := range d.PronunciationSkills {
+		sk := &d.PronunciationSkills[i]
+		if sk.EvidenceLevel == "L3" && sk.LastEvalID == "" && sk.SuspectedErrors > 0 {
+			sk.SuspectLegacy = true
+		}
+	}
 	s.data = d
 	return nil
 }
@@ -131,13 +157,13 @@ func (s *Store) persistLocked() error {
 func (s *Store) Snapshot() Data {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := Data{
+	return Data{
 		PronunciationSkills: append([]PronunciationSkill{}, s.data.PronunciationSkills...),
 		CodeSwitchTargets:   append([]CodeSwitchTarget{}, s.data.CodeSwitchTargets...),
 		PhrasingHabits:      append([]PhrasingHabit{}, s.data.PhrasingHabits...),
 		DrillStats:          s.data.DrillStats,
+		ProcessedEvalIDs:    append([]string{}, s.data.ProcessedEvalIDs...),
 	}
-	return out
 }
 
 func norm(s string) string {
@@ -159,6 +185,53 @@ func evidenceRank(ev string) int {
 	}
 }
 
+// ContainsTargetPhrase performs language-safe matching:
+// - English: strict whole-word/phrase boundary matching (so "friendship" NEVER matches "ship"!)
+// - Japanese: normalized phrase matching rejecting single-character false collisions.
+func ContainsTargetPhrase(lang, text, target string) bool {
+	t := strings.TrimSpace(target)
+	u := strings.TrimSpace(text)
+	if t == "" || u == "" {
+		return false
+	}
+	if lang == "ja" || hasJapaneseRunes(t) {
+		cleanU := stripPunctSpace(u)
+		cleanT := stripPunctSpace(t)
+		runesT := []rune(cleanT)
+		if len(runesT) < 2 {
+			return false
+		}
+		return strings.Contains(cleanU, cleanT)
+	}
+	// English whole-word / whole-phrase boundary match
+	normT := norm(t)
+	if len(normT) < 2 {
+		return false
+	}
+	pattern := `(?i)(?:^|[^a-z0-9'])` + regexp.QuoteMeta(normT) + `(?:$|[^a-z0-9'])`
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return false
+	}
+	return re.MatchString(u)
+}
+
+func hasJapaneseRunes(s string) bool {
+	for _, r := range s {
+		if (r >= 0x3040 && r <= 0x30FF) || (r >= 0x4E00 && r <= 0x9FFF) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripPunctSpace(s string) string {
+	return strings.NewReplacer(
+		" ", "", "\t", "", "\n", "", "　", "",
+		"、", "", "。", "", "！", "", "？", "", "!", "", "?", "", ",", "", ".", "",
+	).Replace(s)
+}
+
 // RecordCodeSwitch registers a Chinese-to-target bridge expression into the Spaced Retrieval queue.
 func (s *Store) RecordCodeSwitch(lang, chineseCue, target, reading, explanation string) {
 	target = strings.TrimSpace(target)
@@ -169,7 +242,7 @@ func (s *Store) RecordCodeSwitch(lang, chineseCue, target, reading, explanation 
 	if lang != "ja" {
 		lang = "en"
 	}
-	now := time.Now().UnixMilli()
+	now := s.nowFn().UnixMilli()
 	key := norm(target)
 
 	s.mu.Lock()
@@ -180,9 +253,9 @@ func (s *Store) RecordCodeSwitch(lang, chineseCue, target, reading, explanation 
 			c.Exposures++
 			c.UpdatedAt = now
 			if c.Stage == "mastered" {
-				c.Stage = "practicing"
+				c.Stage = "reformulated"
 			}
-			c.NextDueAt = now + int64(5*time.Minute/time.Millisecond)
+			c.NextDueAt = now + int64(3*time.Minute/time.Millisecond)
 			_ = s.persistLocked()
 			return
 		}
@@ -207,37 +280,45 @@ func (s *Store) RecordCodeSwitch(lang, chineseCue, target, reading, explanation 
 	_ = s.persistLocked()
 }
 
-// MarkReformulated advances a code-switch expression after the learner immediately re-speaks it without Chinese.
-func (s *Store) MarkReformulated(lang, target string) {
-	key := norm(target)
-	if key == "" {
-		return
+// MarkReformulated advances a bridge expression ONLY if spokenTranscript actually contains the target expression!
+func (s *Store) MarkReformulated(lang, target, spokenTranscript string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" || strings.TrimSpace(spokenTranscript) == "" {
+		return false
 	}
-	now := time.Now().UnixMilli()
+	if !ContainsTargetPhrase(lang, spokenTranscript, target) {
+		return false
+	}
+	key := norm(target)
+	now := s.nowFn().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.data.CodeSwitchTargets {
 		c := &s.data.CodeSwitchTargets[i]
-		if (lang == "" || c.Lang == lang) && (norm(c.Target) == key || strings.Contains(key, norm(c.Target))) {
+		if (lang == "" || c.Lang == lang) && norm(c.Target) == key {
 			if c.Stage == "new" {
 				c.Stage = "reformulated"
 			}
-			c.NextDueAt = now + int64(24*time.Hour/time.Millisecond)
+			// Require at least 5 minutes before qualifying for short-term autonomous recall
+			c.NextDueAt = now + int64(5*time.Minute/time.Millisecond)
 			c.UpdatedAt = now
 			_ = s.persistLocked()
-			return
+			return true
 		}
 	}
+	return false
 }
 
-// DetectAutonomousRecall checks whether the learner naturally produced any tracked target expressions
-// in their latest verbatim utterance, advancing spaced retrieval intervals.
-func (s *Store) DetectAutonomousRecall(lang, verbatimText string) []string {
-	low := norm(verbatimText)
-	if low == "" {
+// DetectAutonomousRecall checks whether the learner naturally produced any DUE tracked target expressions
+// in their latest verbatim utterance, enforcing whole-word/phrase matching, NextDueAt, AND cross-session mastery!
+func (s *Store) DetectAutonomousRecall(lang, verbatimText, sessionID string) []string {
+	if strings.TrimSpace(verbatimText) == "" {
 		return nil
 	}
-	now := time.Now().UnixMilli()
+	now := s.nowFn().UnixMilli()
+	if sessionID == "" {
+		sessionID = s.nowFn().Format("2006-01-02")
+	}
 	var recalled []string
 	changed := false
 
@@ -251,27 +332,40 @@ func (s *Store) DetectAutonomousRecall(lang, verbatimText string) []string {
 		if lang != "" && lang != "mixed" && c.Lang != lang {
 			continue
 		}
-		tk := norm(c.Target)
-		if len([]rune(tk)) < 2 {
+		if !ContainsTargetPhrase(c.Lang, verbatimText, c.Target) {
 			continue
 		}
-		if strings.Contains(low, tk) {
-			c.AutonomousUses++
-			c.UpdatedAt = now
-			switch {
-			case c.AutonomousUses >= 3:
-				c.Stage = "mastered"
-				c.NextDueAt = now + int64(14*24*time.Hour/time.Millisecond)
-			case c.AutonomousUses == 2:
-				c.Stage = "recalled"
-				c.NextDueAt = now + int64(3*24*time.Hour/time.Millisecond)
-			default:
-				c.Stage = "recalled"
-				c.NextDueAt = now + int64(24*time.Hour/time.Millisecond)
-			}
-			recalled = append(recalled, c.Target)
-			changed = true
+		// Enforce real spaced retrieval: repeating in the same minute before NextDueAt does NOT advance mastery!
+		if c.NextDueAt > 0 && now < c.NextDueAt {
+			continue
 		}
+		// Repeating multiple times inside the exact same session never stacks distinct sessions!
+		if c.LastRecallSessionID == sessionID && c.Stage != "new" && c.Stage != "reformulated" {
+			continue
+		}
+
+		isNewSession := c.LastRecallSessionID != "" && c.LastRecallSessionID != sessionID
+		c.AutonomousUses++
+		if c.LastRecallSessionID != sessionID {
+			c.DistinctSessions++
+			c.LastRecallSessionID = sessionID
+		}
+		c.UpdatedAt = now
+
+		switch {
+		case c.DistinctSessions >= 3 && c.AutonomousUses >= 3:
+			c.Stage = "mastered"
+			c.NextDueAt = now + int64(14*24*time.Hour/time.Millisecond)
+		case isNewSession || c.DistinctSessions >= 2:
+			c.Stage = "cross_session_recalled"
+			c.NextDueAt = now + int64(3*24*time.Hour/time.Millisecond)
+		default:
+			c.Stage = "short_term_recalled"
+			// Must come back in a later session (>= 12h spacing) to reach cross_session_recalled!
+			c.NextDueAt = now + int64(12*time.Hour/time.Millisecond)
+		}
+		recalled = append(recalled, c.Target)
+		changed = true
 	}
 	if changed {
 		_ = s.persistLocked()
@@ -279,16 +373,16 @@ func (s *Store) DetectAutonomousRecall(lang, verbatimText string) []string {
 	return recalled
 }
 
-// RecordPronunciationObservation stores ONLY L2+ evidence-backed pronunciation observations (never L0/L1!).
-func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evidenceLevel string, isError bool) {
+// RecordPronunciationObservation stores ONLY L2+ evidence-backed observations with optional idempotent evalID.
+// Returns true if recorded, false if rejected (evidence < L2 or duplicate evalID).
+func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evidenceLevel, evalID string, isError bool) bool {
 	if evidenceRank(evidenceLevel) < 2 {
-		// Strict evidence gate: NEVER pollute pronunciation profile from L0/L1 text-only guesses!
-		return
+		return false
 	}
 	issueType = strings.TrimSpace(issueType)
 	word = strings.TrimSpace(word)
 	if issueType == "" && word == "" {
-		return
+		return false
 	}
 	if lang != "ja" {
 		lang = "en"
@@ -297,12 +391,25 @@ func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evide
 	if skillName == "" {
 		skillName = word
 	}
-	sessionKey := time.Now().Format("2006-01-02")
-	now := time.Now().UnixMilli()
+	sessionKey := s.nowFn().Format("2006-01-02")
+	now := s.nowFn().UnixMilli()
 	key := norm(skillName)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if evalID != "" && s.evalIDIndex[evalID] {
+		return false
+	}
+	if evalID != "" {
+		s.evalIDIndex[evalID] = true
+		s.data.ProcessedEvalIDs = append(s.data.ProcessedEvalIDs, evalID)
+		if len(s.data.ProcessedEvalIDs) > 400 {
+			old := s.data.ProcessedEvalIDs[0]
+			delete(s.evalIDIndex, old)
+			s.data.ProcessedEvalIDs = s.data.ProcessedEvalIDs[1:]
+		}
+	}
+
 	for i := range s.data.PronunciationSkills {
 		sk := &s.data.PronunciationSkills[i]
 		if sk.Lang == lang && norm(sk.Skill) == key {
@@ -313,6 +420,10 @@ func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evide
 			if sk.LastSessionKey != sessionKey {
 				sk.ConfirmedSessions++
 				sk.LastSessionKey = sessionKey
+			}
+			if evalID != "" {
+				sk.LastEvalID = evalID
+				sk.SuspectLegacy = false
 			}
 			if evidenceRank(evidenceLevel) > evidenceRank(sk.EvidenceLevel) {
 				sk.EvidenceLevel = evidenceLevel
@@ -347,7 +458,7 @@ func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evide
 			}
 			sk.UpdatedAt = now
 			_ = s.persistLocked()
-			return
+			return true
 		}
 	}
 
@@ -373,6 +484,7 @@ func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evide
 		SuspectedErrors:   errCnt,
 		ConfirmedSessions: 1,
 		LastSessionKey:    sessionKey,
+		LastEvalID:        evalID,
 		Confidence:        0.45,
 		EvidenceLevel:     evidenceLevel,
 		Status:            status,
@@ -384,9 +496,9 @@ func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evide
 		s.data.PronunciationSkills = s.data.PronunciationSkills[:40]
 	}
 	_ = s.persistLocked()
+	return true
 }
 
-// RecordPhrasingHabit records a recurring expression pattern (valid even at L0/L1 since it's textual).
 func (s *Store) RecordPhrasingHabit(lang, habit, betterPattern string) {
 	habit = strings.TrimSpace(habit)
 	if habit == "" {
@@ -395,7 +507,7 @@ func (s *Store) RecordPhrasingHabit(lang, habit, betterPattern string) {
 	if lang != "ja" {
 		lang = "en"
 	}
-	now := time.Now().UnixMilli()
+	now := s.nowFn().UnixMilli()
 	key := norm(habit)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -425,27 +537,94 @@ func (s *Store) RecordPhrasingHabit(lang, habit, betterPattern string) {
 	_ = s.persistLocked()
 }
 
-// RecordDrillOutcome updates structured drill stats and pronunciation mastery after a Minimal Pairs or Japanese Mora drill.
-func (s *Store) RecordDrillOutcome(lang, skill, example string, listeningTotal, listeningRight int, speakingPassed bool) {
-	now := time.Now().UnixMilli()
+// RecordListeningDrill saves listening discrimination quiz results independently (NEVER creates pronunciation errors!).
+func (s *Store) RecordListeningDrill(quizID string, total, right int) bool {
+	if total <= 0 {
+		return false
+	}
+	if right < 0 {
+		right = 0
+	}
+	if right > total {
+		right = total
+	}
+	now := s.nowFn().UnixMilli()
 	s.mu.Lock()
-	s.data.DrillStats.TotalSessions++
-	s.data.DrillStats.ListeningTotal += listeningTotal
-	s.data.DrillStats.ListeningRight += listeningRight
-	if speakingPassed {
-		s.data.DrillStats.SpeakingPassed++
+	defer s.mu.Unlock()
+	if quizID != "" && s.evalIDIndex[quizID] {
+		return false
+	}
+	if quizID != "" {
+		s.evalIDIndex[quizID] = true
+		s.data.ProcessedEvalIDs = append(s.data.ProcessedEvalIDs, quizID)
+	}
+	s.data.DrillStats.TotalListeningSessions++
+	s.data.DrillStats.ListeningTotal += total
+	s.data.DrillStats.ListeningRight += right
+	s.data.DrillStats.LastDrillAt = now
+	_ = s.persistLocked()
+	return true
+}
+
+// RecordVerifiedSpeakingDrill records ONLY a server-verified L3 prosody evaluation (idempotent via evalID).
+// Status MUST be "clear" or "review_suggested" — "not_attempted" and "insufficient_evidence" are strictly rejected!
+func (s *Store) RecordVerifiedSpeakingDrill(lang, skill, example, evalID, speakingStatus string) (recorded bool, duplicate bool) {
+	if evalID == "" {
+		return false, false
+	}
+	if speakingStatus != "clear" && speakingStatus != "review_suggested" {
+		return false, false
+	}
+	s.mu.RLock()
+	already := s.evalIDIndex[evalID]
+	s.mu.RUnlock()
+	if already {
+		return false, true
+	}
+
+	isErr := speakingStatus == "review_suggested"
+	tip := "L3 声学韵律（F0 走势与时长）复核正常"
+	if isErr {
+		tip = "L3 声学韵律检测到 F0 走向或时长差异，建议对照示范复听"
+	}
+	ok := s.RecordPronunciationObservation(lang, skill, example, tip, "L3", evalID, isErr)
+	if !ok {
+		return false, false
+	}
+	now := s.nowFn().UnixMilli()
+	s.mu.Lock()
+	s.data.DrillStats.TotalSpeakingSessions++
+	if isErr {
+		s.data.DrillStats.SpeakingReview++
+	} else {
+		s.data.DrillStats.SpeakingClear++
 	}
 	s.data.DrillStats.LastDrillAt = now
 	_ = s.persistLocked()
 	s.mu.Unlock()
+	return true, false
+}
 
-	if skill != "" {
-		tip := "专项声学微练已通过，继续保持"
-		if !speakingPassed {
-			tip = "专项声学微练待巩固，注意对比示范音高与时长"
+// ReviewLegacySkill lets the user confirm or clear a suspect legacy pronunciation record.
+func (s *Store) ReviewLegacySkill(id, action string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.PronunciationSkills {
+		if s.data.PronunciationSkills[i].ID == id {
+			switch action {
+			case "confirm":
+				s.data.PronunciationSkills[i].SuspectLegacy = false
+				s.data.PronunciationSkills[i].UpdatedAt = s.nowFn().UnixMilli()
+			case "delete":
+				s.data.PronunciationSkills = append(s.data.PronunciationSkills[:i], s.data.PronunciationSkills[i+1:]...)
+			default:
+				return false
+			}
+			_ = s.persistLocked()
+			return true
 		}
-		s.RecordPronunciationObservation(lang, skill, example, tip, "L3", !speakingPassed)
 	}
+	return false
 }
 
 func (s *Store) DeleteItem(kind, id string) bool {
@@ -491,7 +670,7 @@ func (s *Store) DeleteItem(kind, id string) bool {
 }
 
 // BuildCompactMemoryPrompt generates a tight, language-scoped mentor memory snippet (~80-120 tokens)
-// safe for 4K offline local-LLM context budgets!
+// excluding suspect legacy records so unverified data NEVER leaks into mentor prompts!
 func (s *Store) BuildCompactMemoryPrompt(targetLang string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -500,12 +679,11 @@ func (s *Store) BuildCompactMemoryPrompt(targetLang string) string {
 		return targetLang == "" || targetLang == "mixed" || l == targetLang
 	}
 
-	// 1. Confirmed / practicing pronunciation skills (ONLY L2+ with >=2 sessions or L3+)
 	var prLines []string
 	prCopy := append([]PronunciationSkill{}, s.data.PronunciationSkills...)
 	sort.Slice(prCopy, func(i, j int) bool { return prCopy[i].Confidence > prCopy[j].Confidence })
 	for _, sk := range prCopy {
-		if !matchLang(sk.Lang) || sk.Status == "mastered" {
+		if !matchLang(sk.Lang) || sk.Status == "mastered" || sk.SuspectLegacy || sk.SuspectedErrors <= 0 {
 			continue
 		}
 		if sk.ConfirmedSessions < 2 && evidenceRank(sk.EvidenceLevel) < 3 {
@@ -517,9 +695,8 @@ func (s *Store) BuildCompactMemoryPrompt(targetLang string) string {
 		}
 	}
 
-	// 2. Due Spaced Retrieval expressions (create a natural conversational chance to use them!)
 	var csLines []string
-	now := time.Now().UnixMilli()
+	now := s.nowFn().UnixMilli()
 	for _, c := range s.data.CodeSwitchTargets {
 		if !matchLang(c.Lang) || c.Stage == "mastered" {
 			continue
@@ -532,7 +709,6 @@ func (s *Store) BuildCompactMemoryPrompt(targetLang string) string {
 		}
 	}
 
-	// 3. Top phrasing habits
 	var habitLines []string
 	for _, h := range s.data.PhrasingHabits {
 		if !matchLang(h.Lang) {

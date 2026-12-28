@@ -17,6 +17,7 @@ type ReflectionTurn struct {
 	Role            string               `json:"role"`
 	Text            string               `json:"text"`
 	Score           int                  `json:"score,omitempty"`
+	EvidenceLevel   string               `json:"evidenceLevel,omitempty"`
 	Issues          []PronunciationIssue `json:"issues,omitempty"`
 	CodeSwitchFixes []CodeSwitchFix      `json:"codeSwitchFixes,omitempty"`
 	NaturalRewrite  string               `json:"naturalRewrite,omitempty"`
@@ -174,6 +175,7 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 	sc := FindScenario(req.ScenarioID)
 	userTurns := 0
 	scoreSum, scoreCount := 0, 0
+	verifiedAudioTurns := 0
 	var transcriptBuf strings.Builder
 	for _, t := range req.Turns {
 		role := "Learner"
@@ -184,6 +186,9 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 			if t.Score > 0 {
 				scoreSum += t.Score
 				scoreCount++
+				verifiedAudioTurns++
+			} else if t.EvidenceLevel == "L2" || t.EvidenceLevel == "L3" || t.EvidenceLevel == "L4" {
+				verifiedAudioTurns++
 			}
 		}
 		transcriptBuf.WriteString(fmt.Sprintf("%s: %s\n", role, strings.TrimSpace(t.Text)))
@@ -206,8 +211,17 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 		avgScore = scoreSum / scoreCount
 	}
 
+	scoreDesc := "未进行百分制听音打分（严禁将未评测说成 0 分！）"
+	if scoreCount > 0 {
+		scoreDesc = fmt.Sprintf("平均听感参考 %d 分", avgScore)
+	}
+	pronRule := ""
+	if verifiedAudioTurns == 0 {
+		pronRule = "\nSTRICT EVIDENCE RULE: There is ZERO verified acoustic/audio evidence in this session. You MUST return \"pronunciationRoots\": [] (empty array) and NEVER invent pronunciation flaws or describe unmeasured speech as 0 points!"
+	}
+
 	prompt := fmt.Sprintf(`You are EchoTalk's Wise Language Mentor — a warm, lucid, deeply perceptive English & Japanese scholar reviewing a complete conversation session with your Chinese-speaking student.
-Scenario: %s. Target language: %s. Learner level: %s. User turns: %d. Average pronunciation score: %d.
+Scenario: %s. Target language: %s. Learner level: %s. User turns: %d. Acoustic status: %s.%s
 
 Session log:
 %s
@@ -230,7 +244,7 @@ Return STRICTLY valid JSON:
   "vocabSuggestions": [
     {"word": "high-value word/phrase from this session", "lang": "en or ja", "reading": "Kana if ja else empty", "phonetic": "IPA or Romaji", "translation": "concise Chinese meaning", "tip": "usage/pronunciation insight"}
   ]
-}`, sc.Title, req.TargetLang, req.Level, userTurns, avgScore, transcriptBuf.String())
+}`, sc.Title, req.TargetLang, req.Level, userTurns, scoreDesc, pronRule, transcriptBuf.String())
 
 	var rec reflection.Record
 	provider := a.resolveProvider(cfg)
@@ -286,6 +300,10 @@ Return STRICTLY valid JSON:
 	rec.TurnCount = userTurns
 	rec.AvgScore = avgScore
 	rec.EngineUsed = engine
+	if verifiedAudioTurns == 0 {
+		// Hard code-level guard: NEVER write fabricated pronunciation roots without audio evidence!
+		rec.PronunciationRoots = []string{}
+	}
 	if strings.TrimSpace(rec.Title) == "" {
 		rec.Title = sc.Title + " · 智者复盘"
 	}

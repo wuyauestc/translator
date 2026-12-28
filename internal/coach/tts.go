@@ -69,13 +69,13 @@ func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, 
 
 	// 0. Local Offline TTS Engine (Kokoro-82M via local-engine -> macOS offline `say` fallback)
 	if strictOffline {
-		if data, ct, err := t.fetchLocalEngineTTS(ctx, clean, lang, accent, cfg.Local); err == nil && len(data) > 300 {
+		if data, ct, backend, err := t.fetchLocalEngineTTS(ctx, clean, lang, accent, cfg.Local); err == nil && len(data) > 300 {
 			t.putCache(cacheKey, data, ct)
-			return data, ct, "local-kokoro", nil
+			return data, ct, backend, nil
 		}
 		if data, ct, err := t.synthesizeMacOffline(ctx, clean, lang, accent); err == nil && len(data) > 300 {
 			t.putCache(cacheKey, data, ct)
-			return data, ct, "local-macos", nil
+			return data, ct, "local-macos-say", nil
 		}
 		return nil, "", "", errors.New("严格离线模式下本地 TTS 未就绪：请启动本地 MLX 引擎（scripts/start-local-engine.sh）")
 	}
@@ -166,10 +166,10 @@ func (t *TTSService) putCache(k string, data []byte, ct string) {
 	t.cache[k] = cachedAudio{data: data, ct: ct}
 }
 
-func (t *TTSService) fetchLocalEngineTTS(ctx context.Context, text, lang, accent string, lCfg config.LocalConfig) ([]byte, string, error) {
-	base := strings.TrimRight(lCfg.BaseURL, "/")
-	if base == "" {
-		base = "http://127.0.0.1:3891"
+func (t *TTSService) fetchLocalEngineTTS(ctx context.Context, text, lang, accent string, lCfg config.LocalConfig) ([]byte, string, string, error) {
+	base, err := ValidateLoopbackBaseURL(lCfg.BaseURL)
+	if err != nil {
+		return nil, "", "", err
 	}
 	voice := lCfg.TTSVoiceEn
 	if lang == "ja" {
@@ -185,27 +185,29 @@ func (t *TTSService) fetchLocalEngineTTS(ctx context.Context, text, lang, accent
 	})
 	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	// Direct localhost client (never through external proxy!)
-	localClient := &http.Client{Timeout: 12 * time.Second}
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, base+"/tts", bytes.NewReader(payload))
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := localClient.Do(req)
+	resp, err := localHTTPClient(12 * time.Second).Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("local TTS HTTP %d", resp.StatusCode)
+		return nil, "", "", fmt.Errorf("local TTS HTTP %d", resp.StatusCode)
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "audio/wav"
 	}
+	backend := strings.TrimSpace(resp.Header.Get("X-Local-TTS-Backend"))
+	if backend == "" {
+		backend = "local-unknown"
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return data, strings.Split(ct, ";")[0], err
+	return data, strings.Split(ct, ";")[0], backend, err
 }
 
 func (t *TTSService) synthesizeMacOffline(ctx context.Context, text, lang, accent string) ([]byte, string, error) {

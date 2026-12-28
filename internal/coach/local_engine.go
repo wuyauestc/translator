@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -32,6 +34,7 @@ type AcousticAnalyzeRequest struct {
 	RefText         string `json:"refText"`
 	Lang            string `json:"lang"`
 	Accent          string `json:"accent"`
+	DrillCategory   string `json:"drillCategory,omitempty"`
 }
 
 type localASRSegment struct {
@@ -52,20 +55,42 @@ type localASRResponse struct {
 	Error              string            `json:"error"`
 }
 
-func localBaseURL(lCfg config.LocalConfig) string {
-	base := strings.TrimRight(strings.TrimSpace(lCfg.BaseURL), "/")
-	if base == "" {
-		return "http://127.0.0.1:3891"
+// ValidateLoopbackBaseURL enforces that local inference traffic ONLY ever talks to localhost/127.0.0.1/::1.
+func ValidateLoopbackBaseURL(raw string) (string, error) {
+	s := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if s == "" {
+		return "http://127.0.0.1:3891", nil
 	}
-	return base
+	u, err := url.Parse(s)
+	if err != nil {
+		return "", fmt.Errorf("本地引擎地址格式错误: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", fmt.Errorf("本地引擎地址仅允许 http/https 协议: %s", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return "", fmt.Errorf("安全与严格离线策略限制：本地引擎地址仅允许本机回环地址 (127.0.0.1 / localhost / ::1)，已拒绝 %q", host)
+		}
+	}
+	return s, nil
 }
 
-// localHTTPClient talks directly to 127.0.0.1 without ever going through an external proxy.
+func localBaseURL(lCfg config.LocalConfig) (string, error) {
+	return ValidateLoopbackBaseURL(lCfg.BaseURL)
+}
+
+// localHTTPClient talks strictly to localhost with NO proxy and NO redirects!
 func localHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			Proxy: nil,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -104,8 +129,13 @@ func (a *Analyzer) doLocalJSON(ctx context.Context, method, endpoint string, bod
 }
 
 func (a *Analyzer) CheckLocalStatus(ctx context.Context, lCfg config.LocalConfig) LocalStatus {
-	base := localBaseURL(lCfg)
 	var st LocalStatus
+	base, err := localBaseURL(lCfg)
+	if err != nil {
+		st.Running = false
+		st.Error = err.Error()
+		return st
+	}
 	st.BaseURL = base
 	if err := a.doLocalJSON(ctx, http.MethodGet, base+"/health", nil, 3*time.Second, &st); err != nil {
 		st.Running = false
@@ -118,7 +148,10 @@ func (a *Analyzer) CheckLocalStatus(ctx context.Context, lCfg config.LocalConfig
 }
 
 func (a *Analyzer) callLocalChatJSON(ctx context.Context, lCfg config.LocalConfig, task, sysMsg, prompt string, temp float64, maxTokens int, out any) (string, error) {
-	base := localBaseURL(lCfg)
+	base, err := localBaseURL(lCfg)
+	if err != nil {
+		return "", err
+	}
 	payload := map[string]any{
 		"task":         task,
 		"model":        lCfg.LLMModel,
@@ -155,16 +188,20 @@ func (a *Analyzer) AnalyzeAcoustic(ctx context.Context, req AcousticAnalyzeReque
 	if strings.TrimSpace(req.UserAudioBase64) == "" {
 		return AcousticReport{}, errors.New("缺少用户录音音频")
 	}
-	base := localBaseURL(cfg.Local)
+	base, err := localBaseURL(cfg.Local)
+	if err != nil {
+		return AcousticReport{}, err
+	}
 	accent := req.Accent
 	if accent == "" {
 		accent = cfg.EnglishAccent
 	}
 	payload := map[string]any{
-		"audioBase64": stripDataURLPrefix(req.UserAudioBase64),
-		"refText":     strings.TrimSpace(req.RefText),
-		"lang":        defaultLang(req.Lang),
-		"accent":      accent,
+		"audioBase64":   stripDataURLPrefix(req.UserAudioBase64),
+		"refText":       strings.TrimSpace(req.RefText),
+		"lang":          defaultLang(req.Lang),
+		"accent":        accent,
+		"drillCategory": strings.TrimSpace(req.DrillCategory),
 	}
 	var resp struct {
 		OK     bool           `json:"ok"`
@@ -181,7 +218,10 @@ func (a *Analyzer) AnalyzeAcoustic(ctx context.Context, req AcousticAnalyzeReque
 }
 
 func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg config.Settings, hasAudio bool) (TurnResponse, error) {
-	base := localBaseURL(cfg.Local)
+	base, err := localBaseURL(cfg.Local)
+	if err != nil {
+		return TurnResponse{}, err
+	}
 	verbatim := strings.TrimSpace(req.Transcript)
 	var asrSegs []localASRSegment
 	var acoustic *AcousticReport
@@ -294,7 +334,10 @@ func (a *Analyzer) evaluateShadowingLocal(ctx context.Context, req ShadowRequest
 			EngineUsed:    "local",
 		}, nil
 	}
-	base := localBaseURL(cfg.Local)
+	base, err := localBaseURL(cfg.Local)
+	if err != nil {
+		return ShadowResponse{}, err
+	}
 	// 1. Acoustic F0 + duration comparison against synthesized native reference audio!
 	rep, err := a.AnalyzeAcoustic(ctx, AcousticAnalyzeRequest{
 		UserAudioBase64: req.AudioBase64,
@@ -306,7 +349,7 @@ func (a *Analyzer) evaluateShadowingLocal(ctx context.Context, req ShadowRequest
 		return ShadowResponse{}, fmt.Errorf("本地声学对比失败（请确认已启动 local-engine）：%w", err)
 	}
 
-	// 2. Local Whisper verbatim check
+	// 2. Local Whisper verbatim check (verify the user actually spoke the intended sentence!)
 	heard := strings.TrimSpace(req.Transcript)
 	var asrResp localASRResponse
 	if aErr := a.doLocalJSON(ctx, http.MethodPost, base+"/asr", map[string]any{
@@ -317,10 +360,14 @@ func (a *Analyzer) evaluateShadowingLocal(ctx context.Context, req ShadowRequest
 		heard = strings.TrimSpace(asrResp.VerbatimTranscript)
 	}
 
-	passed := rep.Verdict == "clear" && rep.Quality.OK
-	fb := "已完成本地 Praat 声学曲线（F0 相对半音 + 时长）对比。"
+	contentMatch := heard == "" || simpleSimilarityScore(req.TargetSentence, heard) >= 68
+	passed := rep.Verdict == "clear" && rep.Quality.OK && contentMatch
+	fb := "已完成本地 Praat 声学曲线（F0 走势 + 时长）对比。"
 	if len(rep.Observations) > 0 {
 		fb = strings.Join(rep.Observations, " ")
+	}
+	if !contentMatch {
+		fb = fmt.Sprintf("识别到的内容「%s」与目标句差异较大，暂不判定通过。", heard) + " " + fb
 	}
 	return ShadowResponse{
 		Score:         0, // Honest L3 evidence: show objective acoustic curves & 3-state verdict rather than uncalibrated %

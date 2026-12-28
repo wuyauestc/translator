@@ -1,6 +1,6 @@
 (function () {
   const $ = (id) => document.getElementById(id);
-  const { MicCapture, PCMPlayer, encodeWAV, prepareMeasurementWAV, boostPCM, makeQuietTailBase64, arrayBufferToBase64, speakTTS, compareSelfAndTTS, stopTTS } = window.EchoAudio;
+  const { MicCapture, PCMPlayer, encodeWAV, prepareMeasurementWAV, boostPCM, makeQuietTailBase64, arrayBufferToBase64, setOfflineStrict, speakTTS, compareSelfAndTTS, stopTTS } = window.EchoAudio;
 
   let settings = null;
   let liveReady = false;
@@ -9,13 +9,50 @@
   let selectedDrill = null;
   let drillQuizAnswer = null;
   let drillQuizStats = { total: 0, right: 0 };
+  let drillQuizId = '';
   let drillMic = new MicCapture();
   let drillRecording = false;
-  let drillLastSpeakingPassed = false;
+  // Phase 2.5: NEVER default speaking to boolean false! Explicit 4-state evidence tracking + server evaluationId
+  let drillSpeakingState = { status: 'not_attempted', evalId: '', phonemeStatus: '', drillCategory: '' };
   let history = []; // { id, role, text, reading, romaji, zh, rubySegments, audioUrl, coachData, lang }
   let vocabList = [];
   let reflectionList = [];
   const wordLookupCache = new Map();
+
+  // T0..T6 live latency telemetry (exposed for reproducible automated verification)
+  window.__echoLiveMetrics = window.__echoLiveMetrics || [];
+  let liveT0Ms = 0;
+  let liveT1Ms = 0;
+  let liveT6Ms = 0;
+  let liveCurrentTurnMode = 'ptt';
+  let liveAwaitingFirstAudio = false;
+
+  function isOfflineStrictActive() {
+    return Boolean(settings?.offlineStrict || settings?.engine === 'local');
+  }
+
+  function syncOfflineAudioGuard() {
+    setOfflineStrict(isOfflineStrictActive());
+  }
+
+  function teardownActiveCloudOrBrowserAudio() {
+    stopLiveSession();
+    stopTTS();
+    if (recognition) {
+      try { recognition.stop(); } catch (_) {}
+      recognition = null;
+    }
+    if (shadowRecog) {
+      try { shadowRecog.stop(); } catch (_) {}
+      shadowRecog = null;
+    }
+    if (isRecordingTurn) {
+      isRecordingTurn = false;
+      $('btn-voice-main')?.classList.remove('recording');
+      if ($('orb-icon')) $('orb-icon').textContent = '🎙';
+      mic.stop();
+    }
+  }
 
   // Voice runtime state
   let mode = 'turn'; // 'turn' | 'live'
@@ -597,11 +634,43 @@
   function renderAcousticBlockHTML(acoustic, canvasId) {
     if (!acoustic || !acoustic.available) return '';
     const vMap = {
-      clear: { label: '✅ 声学节拍与起伏未见明显异常', cls: 'l3' },
+      clear: { label: '✅ 声学节拍与走势未见明显异常', cls: 'l3' },
       review_suggested: { label: '🔍 检测到值得复听对照的声学差异', cls: 'l2' },
       insufficient_evidence: { label: '⚠ 录音证据不足，暂不做声学判定', cls: 'l0' }
     };
     const vm = vMap[acoustic.verdict] || vMap.insufficient_evidence;
+    const pa = acoustic.pitchAnalysis;
+    const da = acoustic.durationAnalysis;
+    const subBadge = (v) => v === 'clear' ? 'l3' : (v === 'review_suggested' ? 'l2' : 'l0');
+    const subLabel = (v) => v === 'clear' ? '正常' : (v === 'review_suggested' ? '建议复听' : '证据不足');
+
+    const separateGrid = (pa || da) ? `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;margin-top:8px;">
+        ${pa ? `
+          <div style="background:rgba(15,23,42,0.55);border:1px solid var(--border);border-radius:10px;padding:8px 10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;">
+              <strong style="font-size:11.5px;color:var(--cyan);">🎵 音高走势分析（独立）</strong>
+              <span class="evidence-pill ${subBadge(pa.verdict)}">${subLabel(pa.verdict)}</span>
+            </div>
+            <div class="muted" style="font-size:11.5px;line-height:1.45;">${esc(pa.summary || '')}</div>
+            ${typeof pa.correlation === 'number' && pa.userTrend ? `<div class="muted" style="font-size:10.5px;margin-top:3px;">走向：你(${esc(pa.userTrend)}) vs 示范(${esc(pa.refTrend || '-')}) · 相关系数 r=${pa.correlation}</div>` : ''}
+          </div>` : ''}
+        ${da ? `
+          <div style="background:rgba(15,23,42,0.55);border:1px solid var(--border);border-radius:10px;padding:8px 10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;">
+              <strong style="font-size:11.5px;color:var(--amber);">⏱ 时长节拍分析（独立）</strong>
+              <span class="evidence-pill ${subBadge(da.verdict)}">${subLabel(da.verdict)}</span>
+            </div>
+            <div class="muted" style="font-size:11.5px;line-height:1.45;">${esc(da.summary || '')}</div>
+          </div>` : ''}
+      </div>` : '';
+
+    const phonemeBanner = (acoustic.phonemeStatus === 'not_evaluated' || acoustic.phonemeNotice) ? `
+      <div style="margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);font-size:11.5px;color:var(--amber);line-height:1.45;">
+        <strong>🔬 专项音素状态：尚未评测（not_evaluated）</strong><br>
+        ${esc(acoustic.phonemeNotice || '当前 Praat 引擎仅测 F0 音高走势与时长，不自动判定辅音摩擦频谱或元音共振峰音素正误。')}
+      </div>` : '';
+
     return `
       <div class="f0-wrap">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
@@ -614,7 +683,9 @@
           ${acoustic.refCurve?.length ? `<span><i class="f0-dot ref"></i>母语示范（时长比 ${acoustic.durationRatio || 1}x）</span>` : ''}
           <span>时长 ${acoustic.durationMs || 0}ms · SNR ${acoustic.quality?.snrDb || 0}dB</span>
         </div>
-        ${(acoustic.observations || []).map((o) => `<div class="muted">• ${esc(o)}</div>`).join('')}
+        ${separateGrid}
+        ${phonemeBanner}
+        ${!pa && !da ? (acoustic.observations || []).map((o) => `<div class="muted">• ${esc(o)}</div>`).join('') : ''}
       </div>
     `;
   }
@@ -1077,9 +1148,11 @@
               let gateOpen = false;
               if (pttRequired) {
                 gateOpen = livePttHeld;
+                if (gateOpen) liveT0Ms = performance.now();
               } else if (rms >= effThresh) {
                 gateOpen = true;
-                liveGateHoldFrames = 8; // ~640ms smooth tail between words
+                liveT0Ms = performance.now();
+                liveGateHoldFrames = 6; // ~480ms smooth tail between words (reduced from 640ms for snappier hands-free T0->T6)
               } else if (liveGateHoldFrames > 0) {
                 gateOpen = true;
                 liveGateHoldFrames--;
@@ -1115,13 +1188,22 @@
                   liveSentSpeechInTurn = true;
                   liveTailSentFrames = 0;
                 } else if (liveSentSpeechInTurn) {
-                  // Send a brief natural silence tail (160ms for PTT, 320ms for hands-free), then explicitly signal end_turn (audioStreamEnd)!
-                  const tailTarget = pttRequired ? 2 : 4;
+                  // Send a brief natural silence tail (160ms for PTT, 240ms for hands-free), then explicitly signal end_turn with T0/T1!
+                  const tailTarget = pttRequired ? 2 : 3;
                   if (liveTailSentFrames < tailTarget) {
                     ws.send(JSON.stringify({ type: 'audio', data: makeQuietTailBase64(int16.length) }));
                     liveTailSentFrames++;
                   } else {
-                    ws.send(JSON.stringify({ type: 'end_turn' }));
+                    liveT1Ms = performance.now();
+                    liveT6Ms = 0;
+                    liveCurrentTurnMode = pttRequired ? 'ptt' : 'handsfree';
+                    liveAwaitingFirstAudio = true;
+                    ws.send(JSON.stringify({
+                      type: 'end_turn',
+                      t0Ms: Number(liveT0Ms.toFixed(1)),
+                      t1Ms: Number(liveT1Ms.toFixed(1)),
+                      mode: liveCurrentTurnMode
+                    }));
                     liveSentSpeechInTurn = false;
                     liveTailSentFrames = 0;
                   }
@@ -1190,7 +1272,22 @@
           stopLiveSession();
         }
       } else if (msg.type === 'audio_delta') {
+        if (liveAwaitingFirstAudio) {
+          liveT6Ms = performance.now();
+          liveAwaitingFirstAudio = false;
+        }
         livePlayer.pushBase64PCM(msg.data, msg.sampleRate || 24000);
+      } else if (msg.type === 'metrics') {
+        const entry = {
+          ...msg,
+          t0Ms: liveT0Ms,
+          t1Ms: liveT1Ms,
+          t6Ms: liveT6Ms,
+          vadHoldMs: liveT1Ms && liveT0Ms ? Number((liveT1Ms - liveT0Ms).toFixed(1)) : 0,
+          t6MinusT1Ms: liveT6Ms && liveT1Ms ? Number((liveT6Ms - liveT1Ms).toFixed(1)) : 0,
+          t6MinusT0Ms: liveT6Ms && liveT0Ms ? Number((liveT6Ms - liveT0Ms).toFixed(1)) : 0
+        };
+        window.__echoLiveMetrics.push(entry);
       } else if (msg.type === 'interrupted') {
         livePlayer.interrupt();
       } else if (msg.type === 'user_transcript') {
@@ -1418,12 +1515,24 @@
       $('sh-compare-ab')?.addEventListener('click', () => {
         compareSelfAndTTS({ selfAudioUrl: selfUrl, text: shadowTarget.text, lang: shadowTarget.lang, accent: settings.englishAccent, rate: settings.speechRate });
       });
-      // Advance Reformulation stage in structured learner profile!
+      // Advance Reformulation stage ONLY when user actually spoke the target expression!
       if (Array.isArray(shadowTarget.reformulateTargets) && shadowTarget.reformulateTargets.length > 0) {
+        const spokenText = (r.heardAs || shadowTranscript || '').trim();
+        let matchedCount = 0;
         for (const t of shadowTarget.reformulateTargets) {
-          api('/api/profile/reformulate', { method: 'POST', body: JSON.stringify({ lang: shadowTarget.lang, target: t }) }).catch(() => {});
+          try {
+            const rfRes = await api('/api/profile/reformulate', {
+              method: 'POST',
+              body: JSON.stringify({ lang: shadowTarget.lang, target: t, spokenTranscript: spokenText })
+            });
+            if (rfRes.reformulated) matchedCount++;
+          } catch (_) {}
         }
-        toast('🔁 主动重述已记录进你的延迟复现档案！');
+        if (matchedCount > 0) {
+          toast('🔁 主动重述验证通过！已进入你的间隔复现档案');
+        } else {
+          toast('💡 录音中尚未识别到目标表达，请完整说出地道句后再试一次（未误记已重述）');
+        }
       }
     } catch (err) {
       out.innerHTML = `<div style="color:var(--rose);">${esc(err.message)}</div>`;
@@ -1554,6 +1663,7 @@
   // ---------- Settings ----------
   function populateSettings(cfg, detectedProxy) {
     settings = cfg;
+    syncOfflineAudioGuard();
     mode = cfg.mode || 'turn';
     document.querySelectorAll('#lang-switch .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.lang === cfg.targetLang));
     document.querySelectorAll('#mode-pills .mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
@@ -1647,8 +1757,14 @@
   }
 
   async function saveSettings(silent = false) {
+    const prevOffline = isOfflineStrictActive();
     const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
     settings = res.settings;
+    syncOfflineAudioGuard();
+    // Phase 2.5 Anti-Leakage: switching into OfflineStrict IMMEDIATELY kills active cloud WS & browser STT!
+    if (!prevOffline && isOfflineStrictActive()) {
+      teardownActiveCloudOrBrowserAudio();
+    }
     liveReady = Boolean(res.liveReady);
     updateModeBanner();
     if (!silent) toast('设置已保存');
@@ -1822,9 +1938,24 @@
     selectedDrill = drill;
     drillQuizAnswer = null;
     drillQuizStats = { total: 0, right: 0 };
-    drillLastSpeakingPassed = false;
+    drillQuizId = `quiz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    drillSpeakingState = { status: 'not_attempted', evalId: '', phonemeStatus: '', drillCategory: drill?.category || '' };
     renderDrillList();
     renderDrillStage(drill, 0);
+  }
+
+  function formatDrillSpeakingBadge() {
+    const map = {
+      not_attempted: { text: '开口状态：尚未录音（不会写入发音弱项）', cls: 'l0' },
+      insufficient_evidence: { text: '开口状态：证据不足（不会写入发音弱项）', cls: 'l0' },
+      review_suggested: { text: '开口状态：检测到声学差异（可复听并记录）', cls: 'l2' },
+      clear: { text: '开口状态：声学走势与时长未见明显异常', cls: 'l3' }
+    };
+    const item = map[drillSpeakingState.status] || map.not_attempted;
+    if (drillSpeakingState.phonemeStatus === 'not_evaluated' && (drillSpeakingState.status === 'clear' || drillSpeakingState.status === 'review_suggested')) {
+      return `<span class="evidence-pill l2">音素暂未自动判定（仅保存盲听成绩）</span>`;
+    }
+    return `<span class="evidence-pill ${item.cls}">${item.text}</span>`;
   }
 
   function renderDrillStage(drill, activeOptIdx = 0) {
@@ -1880,10 +2011,11 @@
           <label class="mini-check"><input type="radio" name="dr-mode" value="sentence"> 练句中迁移：<strong>${esc(curOpt.sentence)}</strong></label>
         </div>
         <div class="muted">${esc(curOpt.sentenceZh || '')}</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <button class="btn" id="dr-speak-ref">🔊 先听当前目标示范</button>
           <button class="btn btn-primary" id="dr-record-btn">🎙 点击开始录音实测</button>
-          <button class="btn btn-sage" id="dr-save-profile">✅ 记录本次训练进修行档案</button>
+          <button class="btn btn-sage" id="dr-save-profile">✅ 保存本次训练记录</button>
+          <span id="dr-speaking-state-pill">${formatDrillSpeakingBadge()}</span>
         </div>
         <div id="dr-acoustic-out"></div>
       </div>
@@ -1903,6 +2035,7 @@
       speakTTS({ text: o.word, lang: drill.lang, accent: settings.englishAccent, rate: settings.speechRate, slow: true });
     }));
     stage.querySelectorAll('.dr-pick').forEach((b) => b.addEventListener('click', () => {
+      drillSpeakingState = { status: 'not_attempted', evalId: '', phonemeStatus: '', drillCategory: drill.category || '' };
       renderDrillStage(drill, Number(b.dataset.idx));
     }));
 
@@ -1966,11 +2099,21 @@
             userAudioBase64: wav.base64,
             refText,
             lang: drill.lang,
-            accent: settings.englishAccent
+            accent: settings.englishAccent,
+            drillCategory: drill.category || ''
           })
         });
         const rep = res.report;
-        drillLastSpeakingPassed = rep.verdict === 'clear' && Boolean(rep.quality?.ok);
+        const st = (!rep.quality?.ok || rep.verdict === 'insufficient_evidence')
+          ? 'insufficient_evidence'
+          : (rep.verdict === 'clear' ? 'clear' : 'review_suggested');
+        drillSpeakingState = {
+          status: st,
+          evalId: rep.evaluationId || '',
+          phonemeStatus: rep.phonemeStatus || '',
+          drillCategory: drill.category || ''
+        };
+        if ($('dr-speaking-state-pill')) $('dr-speaking-state-pill').innerHTML = formatDrillSpeakingBadge();
         out.innerHTML = `
           ${renderAcousticBlockHTML(rep, 'dr-f0-canvas')}
           <div class="msg-actions" style="margin-top:8px;">
@@ -1984,6 +2127,8 @@
           compareSelfAndTTS({ selfAudioUrl: selfUrl, text: refText, lang: drill.lang, accent: settings.englishAccent, rate: settings.speechRate });
         });
       } catch (err) {
+        drillSpeakingState = { status: 'insufficient_evidence', evalId: '', phonemeStatus: '', drillCategory: drill.category || '' };
+        if ($('dr-speaking-state-pill')) $('dr-speaking-state-pill').innerHTML = formatDrillSpeakingBadge();
         out.innerHTML = `<div style="color:var(--amber);font-size:12.5px;">⚠ 声学分析暂不可用：${esc(err.message)}（请确认本地引擎 127.0.0.1:3891 已启动）</div>
           <div class="msg-actions" style="margin-top:6px;"><button class="tiny-btn" id="dr-play-self">▶ 仍可回放自己的原声</button></div>`;
         $('dr-play-self')?.addEventListener('click', () => new Audio(selfUrl).play().catch(() => {}));
@@ -1991,18 +2136,24 @@
     });
 
     stage.querySelector('#dr-save-profile')?.addEventListener('click', async () => {
-      await api('/api/profile/drill', {
+      const res = await api('/api/profile/drill', {
         method: 'POST',
         body: JSON.stringify({
           lang: drill.lang,
           skill: drill.skillKey,
           example: curOpt.word,
+          quizId: drillQuizId,
           listeningTotal: drillQuizStats.total,
           listeningRight: drillQuizStats.right,
-          speakingPassed: drillLastSpeakingPassed
+          evaluationId: drillSpeakingState.evalId,
+          speakingStatus: drillSpeakingState.status
         })
       });
-      toast('✅ 已将 L3 声学专项训练结果写入你的结构化修行档案！');
+      const notes = [];
+      if (res.recordedListening) notes.push(`盲听成绩 (${drillQuizStats.right}/${drillQuizStats.total}) 已独立记录`);
+      if (res.recordedSpeaking) notes.push('L3 实测结果已写入发音档案');
+      else if (res.speakingReason) notes.push(res.speakingReason);
+      toast(notes.length > 0 ? notes.join('；') : '当前暂无新的有效练习记录可保存');
     });
   }
 
@@ -2012,16 +2163,23 @@
       const p = res.profile || {};
       const csEl = $('profile-cs-list');
       const prEl = $('profile-pr-list');
-      const stageNames = { new: '待主动重述', reformulated: '已重述·待延迟复现', recalled: '已自主复现', mastered: '✅ 已掌握' };
+      const stageNames = {
+        new: '待主动重述',
+        reformulated: '已提示重述·待间隔复现',
+        short_term_recalled: '短期自主复现·待跨日巩固',
+        cross_session_recalled: '跨会话复现·待长期掌握',
+        recalled: '已自主复现',
+        mastered: '✅ 长期掌握'
+      };
       if (csEl) {
         const list = p.codeSwitchTargets || [];
         csEl.innerHTML = list.length === 0
-          ? '<div class="muted">对话中夹杂中文卡壳后，这里会自动追踪「主动重述 → 延迟复现 → 自主掌握」全过程。</div>'
+          ? '<div class="muted">对话中夹杂中文卡壳后，这里会自动追踪「初次接触 → 提示重述 → 短期复现 → 跨会话复现 → 长期掌握」全过程。</div>'
           : list.slice(0, 12).map((c) => `
               <div class="profile-row">
                 <div>
                   <span class="cs-zh">${esc(c.chineseCue)}</span> → <strong>${esc(c.target)}</strong>
-                  <div class="muted">${c.lang === 'ja' ? '🇯🇵' : '🇬🇧'} ${stageNames[c.stage] || c.stage} · 自主说出 ${c.autonomousUses || 0} 次</div>
+                  <div class="muted">${c.lang === 'ja' ? '🇯🇵' : '🇬🇧'} ${stageNames[c.stage] || c.stage} · 跨会话自主说出 ${c.autonomousUses || 0} 次</div>
                 </div>
                 <button class="tiny-btn pr-del" data-kind="codeswitch" data-id="${esc(c.id)}">✕</button>
               </div>
@@ -2029,19 +2187,39 @@
       }
       if (prEl) {
         const list = p.pronunciationSkills || [];
-        prEl.innerHTML = list.length === 0
-          ? '<div class="muted">仅录入 L2+ 真实听音与 L3 声学实测证据（L0/L1 文本模式绝不写入假弱项）。</div>'
+        const ds = p.drillStats || {};
+        const listenHtml = ds.listeningTotal > 0
+          ? `<div class="muted" style="margin-bottom:8px;">👂 独立盲听统计：累计答对 ${ds.listeningRight || 0} / ${ds.listeningTotal} 题（与开口声学证据完全隔离）</div>`
+          : '';
+        prEl.innerHTML = listenHtml + (list.length === 0
+          ? '<div class="muted">仅录入经后端核验的 L2+ 真实听音与 L3 声学实测证据（未录音、证据不足、未支持的音素绝不写入假弱项）。</div>'
           : list.slice(0, 12).map((sk) => `
-              <div class="profile-row">
+              <div class="profile-row" style="${sk.suspectLegacy ? 'border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.08);' : ''}">
                 <div>
                   <strong>${sk.lang === 'ja' ? '🇯🇵' : '🇬🇧'} ${esc(sk.skill)}</strong>
                   <span class="evidence-pill ${sk.evidenceLevel === 'L3' || sk.evidenceLevel === 'L4' ? 'l3' : 'l2'}">${esc(sk.evidenceLevel)}</span>
-                  <div class="muted">出现 ${sk.opportunities} 次 · 疑似偏差 ${sk.suspectedErrors} 次 · 跨日证实 ${sk.confirmedSessions} 次</div>
+                  ${sk.suspectLegacy ? `<span class="evidence-pill l0">⚠ 待审核历史记录（暂不注入记忆）</span>` : ''}
+                  <div class="muted">出现 ${sk.opportunities} 次 · 疑似偏差 ${sk.suspectedErrors} 次 · 跨日证实 ${sk.confirmedSessions} 次${sk.suspectReason ? ` · ${esc(sk.suspectReason)}` : ''}</div>
+                  ${sk.suspectLegacy ? `
+                    <div class="msg-actions" style="margin-top:4px;">
+                      <button class="tiny-btn pr-review" data-id="${esc(sk.id)}" data-action="confirm" style="border-color:var(--green);color:var(--green);">✓ 确认为真实弱项</button>
+                      <button class="tiny-btn pr-review" data-id="${esc(sk.id)}" data-action="delete" style="border-color:var(--rose);color:var(--rose);">🗑 删除误记</button>
+                    </div>` : ''}
                 </div>
                 <button class="tiny-btn pr-del" data-kind="pronunciation" data-id="${esc(sk.id)}">✕</button>
               </div>
-            `).join('');
+            `).join(''));
       }
+      document.querySelectorAll('#structured-profile-grid .pr-review').forEach((b) => {
+        b.addEventListener('click', async () => {
+          await api('/api/profile/review', {
+            method: 'POST',
+            body: JSON.stringify({ id: b.dataset.id, action: b.dataset.action })
+          });
+          toast(b.dataset.action === 'confirm' ? '已确认为真实历史弱项' : '已清除该条历史未核验记录');
+          loadReflections();
+        });
+      });
       document.querySelectorAll('#structured-profile-grid .pr-del').forEach((b) => {
         b.addEventListener('click', async () => {
           await api(`/api/profile?kind=${encodeURIComponent(b.dataset.kind)}&id=${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' });
@@ -2106,6 +2284,7 @@
           role: m.role,
           text: m.text,
           score: m.coachData?.pronunciationScore || 0,
+          evidenceLevel: m.coachData?.evidenceLevel || (m.coachData?.audioAnalyzed ? 'L2' : 'L0'),
           issues: m.coachData?.pronunciationIssues || [],
           codeSwitchFixes: m.coachData?.codeSwitchFixes || [],
           naturalRewrite: m.coachData?.naturalRewrite || ''
@@ -2166,16 +2345,17 @@
 
     $('btn-toggle-offline')?.addEventListener('click', async (e) => {
       e.currentTarget.blur();
-      stopLiveSession();
+      teardownActiveCloudOrBrowserAudio();
       const nextOffline = !(settings.offlineStrict || settings.engine === 'local');
       settings.offlineStrict = nextOffline;
       settings.engine = nextOffline ? 'local' : 'auto';
       if ($('set-offline-strict')) $('set-offline-strict').checked = nextOffline;
       if ($('set-engine')) $('set-engine').value = settings.engine;
+      syncOfflineAudioGuard();
       await saveSettings(true);
       if (nextOffline) {
         const ok = await checkLocalEngineStatus(true);
-        toast(ok ? '🛡 已切入严格纯离线模式（100% 本地 M5 推理，零外网请求）' : '🛡 已开启严格纯离线模式（请先运行 ./scripts/start-local-engine.sh 启动本地引擎）');
+        toast(ok ? '🛡 已切入严格纯离线模式（100% 本地 M5 推理，已断开全部云端连接与浏览器语音）' : '🛡 已开启严格纯离线模式（请先运行 ./scripts/start-local-engine.sh 启动本地引擎）');
       } else {
         toast('☁️ 已切换回云端模式');
       }

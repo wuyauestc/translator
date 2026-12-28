@@ -1,7 +1,8 @@
 """
 EchoTalk Local Offline TTS Engine
-Primary: Kokoro-82M ONNX (natural human-grade US/UK English & Japanese when model files present)
+Primary: Kokoro-82M ONNX (natural human-grade US/UK English when model files present)
 Fallback: 100% offline macOS native `say` (Samantha / Daniel / Kyoko / Tingting) — ZERO external network!
+Phase 2.5 Honesty Contract: Always returns the ACTUAL backend used (`local-kokoro` vs `local-macos-say`).
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ class LocalTTSEngine:
         self._lock = threading.Lock()
         self._kokoro = None
         self._kokoro_tried = False
-        self.active_backend = "macos-offline"
+        self.active_backend = "local-macos-say"
 
     def _ensure_kokoro(self):
         if self._kokoro is not None:
@@ -42,7 +43,7 @@ class LocalTTSEngine:
                 try:
                     from kokoro_onnx import Kokoro
                     self._kokoro = Kokoro(str(KOKORO_MODEL), str(KOKORO_VOICES))
-                    self.active_backend = "kokoro-82m-onnx"
+                    self.active_backend = "local-kokoro (EN) + local-macos-say (JA fallback)"
                 except Exception as exc:
                     print(f"[local-tts] kokoro-onnx load skipped ({exc}), using offline macOS say")
                     self._kokoro = None
@@ -52,22 +53,22 @@ class LocalTTSEngine:
         self._ensure_kokoro()
         return self.active_backend
 
-    def synthesize_pcm24k(self, text: str, lang: str = "en", accent: str = "us", voice: str = "") -> tuple[np.ndarray, int]:
-        """Return (int16_samples, sample_rate) completely offline."""
+    def synthesize_pcm24k_with_meta(
+        self, text: str, lang: str = "en", accent: str = "us", voice: str = ""
+    ) -> tuple[np.ndarray, int, str]:
+        """Return (int16_samples, sample_rate, actual_backend) completely offline."""
         clean = (text or "").strip()
         if not clean:
-            return np.zeros(0, dtype=np.int16), 24000
+            return np.zeros(0, dtype=np.int16), 24000, "none"
 
         kokoro = self._ensure_kokoro()
-        if kokoro is not None:
+        # Phase 2.5 Honesty Fix:
+        # kokoro-onnx's bundled espeak-ng phonemizer lacks Japanese Kanji G2P (reads Kanji aloud as "Chinese letter").
+        # Only route English to local-kokoro until pyopenjtalk/misaki[ja] is integrated;
+        # route Japanese & Chinese cleanly to 100% offline macOS Kyoko/Tingting and report `local-macos-say` truthfully!
+        if kokoro is not None and lang not in ("ja", "zh", "zh-CN"):
             try:
-                k_lang = "en-us"
-                k_voice = voice or "af_heart"
-                if lang == "ja":
-                    # Kokoro Japanese requires Japanese phonemizer support; check cleanly and fall back to Kyoko if unavailable
-                    k_lang = "ja"
-                    k_voice = voice if voice.startswith("j") else "jf_alpha"
-                elif accent == "uk":
+                if accent == "uk":
                     k_lang = "en-gb"
                     k_voice = voice if voice.startswith("b") else "bf_emma"
                 else:
@@ -78,17 +79,26 @@ class LocalTTSEngine:
                     samples, sr = kokoro.create(clean, voice=k_voice, speed=1.0, lang=k_lang)
                 if samples is not None and len(samples) > 400:
                     pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
-                    return pcm, int(sr)
+                    return pcm, int(sr), "local-kokoro"
             except Exception as exc:
                 print(f"[local-tts] kokoro fallback for lang={lang}: {exc}")
 
-        return self._macos_say_pcm(clean, lang=lang, accent=accent, sample_rate=24000)
+        pcm, sr = self._macos_say_pcm(clean, lang=lang, accent=accent, sample_rate=24000)
+        return pcm, sr, "local-macos-say"
 
-    def synthesize_wav(self, text: str, lang: str = "en", accent: str = "us", voice: str = "") -> bytes:
-        pcm, sr = self.synthesize_pcm24k(text, lang=lang, accent=accent, voice=voice)
+    def synthesize_pcm24k(self, text: str, lang: str = "en", accent: str = "us", voice: str = "") -> tuple[np.ndarray, int]:
+        pcm, sr, _ = self.synthesize_pcm24k_with_meta(text, lang=lang, accent=accent, voice=voice)
+        return pcm, sr
+
+    def synthesize_wav_with_meta(self, text: str, lang: str = "en", accent: str = "us", voice: str = "") -> tuple[bytes, str]:
+        pcm, sr, backend = self.synthesize_pcm24k_with_meta(text, lang=lang, accent=accent, voice=voice)
         buf = io.BytesIO()
         sf.write(buf, pcm, sr, subtype="PCM_16", format="WAV")
-        return buf.getvalue()
+        return buf.getvalue(), backend
+
+    def synthesize_wav(self, text: str, lang: str = "en", accent: str = "us", voice: str = "") -> bytes:
+        wav, _ = self.synthesize_wav_with_meta(text, lang=lang, accent=accent, voice=voice)
+        return wav
 
     def _macos_say_pcm(self, text: str, lang: str, accent: str, sample_rate: int = 24000) -> tuple[np.ndarray, int]:
         if platform.system() != "Darwin":

@@ -1,8 +1,13 @@
 """
-EchoTalk Phase 2 Acoustic Engine (100% Local & Offline)
+EchoTalk Phase 2.5 Acoustic Engine (100% Local & Offline)
 Uses Praat (parselmouth) to extract speaker-normalized relative semitone F0 contours,
-honest unvoiced gaps (never falsely interpolating across Japanese vowel devoicing),
-recording quality (SNR / clipping), and original duration ratios.
+honest unvoiced gaps, separate Pitch Contour vs Duration/Rhythm analyses,
+and directional contour matching (Pearson r + slope agreement + peak-valley alignment).
+
+HONESTY CONTRACT:
+- Measures F0 trajectory, energy, duration, SNR, and clipping ONLY.
+- NEVER claims to certify English spectral/formant phonemes (/θ/ vs /s/, /r/ vs /l/, /ɪ/ vs /iː/, /æ/ vs /ɛ/).
+- NEVER returns "clear" when reference audio is absent, recording quality fails, or F0 direction contradicts reference!
 """
 
 from __future__ import annotations
@@ -56,6 +61,7 @@ def measure_quality(samples: np.ndarray, sr: int) -> dict[str, Any]:
             "ok": False,
             "snrDb": 0.0,
             "clipped": False,
+            "severeClipping": False,
             "durationMs": dur_ms,
             "voicedRatio": 0.0,
             "warning": "录音过短（不足 0.15 秒），声学证据不足。",
@@ -64,6 +70,7 @@ def measure_quality(samples: np.ndarray, sr: int) -> dict[str, Any]:
     abs_s = np.abs(samples)
     clipped_ratio = float(np.mean(abs_s >= 0.985))
     clipped = clipped_ratio > 0.004
+    severe_clipping = clipped_ratio > 0.03
 
     frame = max(1, int(sr * 0.02))
     rms = np.array([
@@ -79,15 +86,19 @@ def measure_quality(samples: np.ndarray, sr: int) -> dict[str, Any]:
     if speech_lvl < 0.008:
         ok = False
         warnings.append("麦克风音量过低，声学证据不足，请靠近麦克风重试")
-    if clipped:
+    if severe_clipping:
+        ok = False
+        warnings.append("录音存在严重削峰爆音，声学测量不可靠，请离麦克风稍远重试")
+    elif clipped:
         warnings.append("录音存在轻微爆音限幅，建议稍离麦克风 5–10cm")
-    if snr_db < 7.0 and speech_lvl >= 0.008:
+    if snr_db < 6.0 and speech_lvl >= 0.008:
         warnings.append("环境底噪偏高，F0 音高曲线置信度可能下降")
 
     return {
         "ok": ok,
         "snrDb": round(snr_db, 1),
         "clipped": clipped,
+        "severeClipping": severe_clipping,
         "durationMs": dur_ms,
         "voicedRatio": 0.0,
         "warning": "；".join(warnings),
@@ -98,7 +109,7 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
     """
     Extract speaker-normalized relative semitone F0 contour using Praat:
         F_rel = 12 * log2(F0 / F_median)
-    Unvoiced frames are explicitly encoded as None (null in JSON) — NEVER falsely interpolated!
+    Preserves honest unvoiced gaps (None) and continuous timeline t (seconds).
     """
     trimmed, _ = trim_leading_trailing_silence(samples, sr)
     dur_ms = int(round(len(trimmed) / max(1, sr) * 1000))
@@ -112,12 +123,10 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
         }
 
     snd = parselmouth.Sound(trimmed.astype(np.float64), sampling_frequency=float(sr))
-    # Wide human speech pitch range (65Hz bass male .. 520Hz high female)
     pitch = snd.to_pitch(time_step=0.015, pitch_floor=65.0, pitch_ceiling=520.0)
     freqs = pitch.selected_array["frequency"]
     times = pitch.xs()
 
-    # Reliable voiced frames only
     voiced = freqs[(freqs > 65.0) & (freqs < 520.0)]
     voiced_ratio = float(len(voiced) / max(1, len(freqs)))
     if len(voiced) < 4:
@@ -129,7 +138,6 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
             "curve": [],
         }
 
-    # Octave-error guard: filter extreme outliers beyond +/- 14 semitones from median
     median_f0 = float(np.median(voiced))
     rel_all = []
     for f in voiced:
@@ -142,7 +150,6 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
     else:
         pitch_range_st = 0.0
 
-    # Compute local RMS energy aligned with pitch frames
     n_samples = len(trimmed)
     half_win = max(1, int(sr * 0.015))
     raw_rms = []
@@ -155,7 +162,6 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
     if max_rms < 1e-6:
         max_rms = 1.0
 
-    # Downsample gracefully to <= max_points while preserving unvoiced None gaps
     step = max(1, int(math.ceil(len(times) / max_points)))
     curve = []
     t0 = float(times[0]) if len(times) else 0.0
@@ -181,10 +187,125 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
     }
 
 
+def _resample_voiced_contour(curve: list[dict[str, Any]], bins: int = 24) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Resample a curve onto normalized [0..1] relative timeline bins ONLY where voiced frames exist.
+    Returns (values[bins], valid_mask[bins]). Unvoiced bins stay False (never falsely interpolated across gaps!).
+    """
+    vals = np.zeros(bins, dtype=np.float64)
+    counts = np.zeros(bins, dtype=np.int32)
+    if not curve:
+        return vals, counts > 0
+    t_max = max(0.05, float(curve[-1]["t"]))
+    for p in curve:
+        if p["st"] is None:
+            continue
+        idx = min(bins - 1, max(0, int((float(p["t"]) / t_max) * bins)))
+        vals[idx] += float(p["st"])
+        counts[idx] += 1
+    mask = counts > 0
+    vals[mask] = vals[mask] / counts[mask]
+    return vals, mask
+
+
+def compare_pitch_contours(
+    user_curve: list[dict[str, Any]],
+    ref_curve: list[dict[str, Any]],
+    user_range: float,
+    ref_range: float,
+    lang: str,
+) -> dict[str, Any]:
+    """
+    Compare directional pitch shape (Pearson r, global slope sign, peak/valley position, MAE)
+    on overlapping voiced timeline bins without hallucinating over unvoiced gaps.
+    """
+    u_vals, u_mask = _resample_voiced_contour(user_curve, 24)
+    r_vals, r_mask = _resample_voiced_contour(ref_curve, 24)
+    both = u_mask & r_mask
+    overlap = int(np.sum(both))
+
+    if overlap < 5:
+        return {
+            "verdict": "insufficient_evidence",
+            "overlapBins": overlap,
+            "correlation": None,
+            "maeSt": None,
+            "directionMatch": None,
+            "peakOffset": None,
+            "summary": "有效浊音重叠帧不足（可能停顿过多或清化区间占比高），暂不做音高走向判定。",
+        }
+
+    u = u_vals[both]
+    r = r_vals[both]
+    x = np.arange(overlap, dtype=np.float64)
+
+    # Global linear trend slope (rising vs falling!)
+    u_slope = float(np.polyfit(x, u, 1)[0])
+    r_slope = float(np.polyfit(x, r, 1)[0])
+    # Meaningful trend threshold: >= 0.08 semitone per bin (~1.9 st across utterance)
+    u_dir = "rising" if u_slope > 0.08 else ("falling" if u_slope < -0.08 else "level")
+    r_dir = "rising" if r_slope > 0.08 else ("falling" if r_slope < -0.08 else "level")
+    opposite_trend = (u_dir == "rising" and r_dir == "falling") or (u_dir == "falling" and r_dir == "rising")
+    direction_match = not opposite_trend
+
+    # Pearson correlation of relative semitone trajectories
+    u_std = float(np.std(u))
+    r_std = float(np.std(r))
+    if u_std > 0.25 and r_std > 0.25:
+        corr = float(np.corrcoef(u, r)[0, 1])
+    else:
+        corr = 0.0
+
+    # Peak & valley relative position comparison (0..1)
+    u_peak_pos = float(np.argmax(u)) / max(1, overlap - 1)
+    r_peak_pos = float(np.argmax(r)) / max(1, overlap - 1)
+    u_valley_pos = float(np.argmin(u)) / max(1, overlap - 1)
+    r_valley_pos = float(np.argmin(r)) / max(1, overlap - 1)
+    peak_offset = round(abs(u_peak_pos - r_peak_pos), 2)
+    valley_offset = round(abs(u_valley_pos - r_valley_pos), 2)
+    mae_st = round(float(np.mean(np.abs(u - r))), 2)
+
+    # Strict verdict rules: opposite contour direction or negative/low correlation MUST trigger review_suggested!
+    verdict = "clear"
+    notes: list[str] = []
+    if opposite_trend:
+        verdict = "review_suggested"
+        dir_zh = {"rising": "上升", "falling": "下降", "level": "平稳"}
+        notes.append(f"音高整体走向与示范相反（你的曲线呈{dir_zh[u_dir]}，母语示范呈{dir_zh[r_dir]}，相关性 r={corr:.2f}），建议重点对照蓝色与金色曲线调整升降方向。")
+    elif u_std > 0.35 and r_std > 0.35 and corr < 0.25:
+        verdict = "review_suggested"
+        notes.append(f"音高曲线走向与示范差异较大（相关性 r={corr:.2f}，峰位偏差 {int(peak_offset * 100)}%），建议结合下方曲线复听高低转折点。")
+    elif peak_offset > 0.40 and ref_range >= 3.0:
+        verdict = "review_suggested"
+        if lang == "ja":
+            notes.append(f"最高音峰位置相对示范偏移约 {int(peak_offset * 100)}%，请对照确认日语高低降调核是否落在了正确拍位。")
+        else:
+            notes.append(f"重音音高峰位相对示范偏移约 {int(peak_offset * 100)}%，可对照示范把核心重音峰对齐。")
+    elif ref_range >= 3.5 and user_range < max(2.0, ref_range * 0.5):
+        verdict = "review_suggested"
+        notes.append(f"你的音高起伏偏平（{user_range} 半音 vs 示范 {ref_range} 半音），建议适当拉开高低落差。")
+    else:
+        notes.append(f"相对音高走向与示范趋势基本一致（相关性 r={corr:.2f}，平均差 {mae_st} 半音）。")
+
+    return {
+        "verdict": verdict,
+        "overlapBins": overlap,
+        "correlation": round(corr, 3),
+        "maeSt": mae_st,
+        "userTrend": u_dir,
+        "refTrend": r_dir,
+        "directionMatch": direction_match,
+        "peakOffset": peak_offset,
+        "valleyOffset": valley_offset,
+        "summary": " ".join(notes),
+    }
+
+
 def analyze_acoustic_pair(
     user_wav_bytes: bytes,
     ref_wav_bytes: bytes | None = None,
     lang: str = "en",
+    drill_category: str = "",
 ) -> dict[str, Any]:
     user_samples, user_sr = decode_wav_bytes(user_wav_bytes)
     quality = measure_quality(user_samples, user_sr)
@@ -200,44 +321,92 @@ def analyze_acoustic_pair(
             ref_feat = None
 
     observations: list[str] = []
-    verdict = "clear"
+    has_valid_ref = ref_feat is not None and len(ref_feat["curve"]) >= 4 and ref_feat["durationMs"] > 120
+
+    # Separate Pitch Analysis & Duration Analysis explicitly!
+    pitch_analysis: dict[str, Any] = {
+        "verdict": "insufficient_evidence",
+        "summary": "暂无示范对照，仅展示你的 F0 音高曲线。",
+    }
+    duration_analysis: dict[str, Any] = {
+        "verdict": "insufficient_evidence",
+        "durationMs": user_feat["durationMs"],
+        "summary": "暂无示范时长对照。",
+    }
+
+    # Explicit honest scope note for spectral/formant phoneme drills
+    phoneme_notice = ""
+    if drill_category == "minimal_pair":
+        phoneme_notice = "说明：当前 L3 声学引擎测量的是 F0 音高走向与时长节拍；/θ/-/s/、/r/-/l/、/ɪ/-/iː/、/æ/-/ɛ/ 等音素音色差异尚未自动判定，请配合盲听与「原声 vs 示范连播」人工复听。"
 
     if not quality["ok"] or len(user_feat["curve"]) < 4:
         verdict = "insufficient_evidence"
-        observations.append(quality.get("warning") or "有效浊音帧不足，本次不做声学判定，请靠近麦克风清晰再录一次。")
+        msg = quality.get("warning") or "有效浊音帧不足，声学证据不足，暂不做判定。"
+        observations.append(msg)
+        pitch_analysis["summary"] = msg
+        duration_analysis["summary"] = msg
+    elif not has_valid_ref:
+        # Honest rule: WITHOUT a reference recording, NEVER declare "clear" match!
+        verdict = "insufficient_evidence"
+        if quality.get("warning"):
+            observations.append(quality["warning"])
+        observations.append(f"已提取你的相对半音 F0 曲线（中位 {user_feat['medianF0Hz']}Hz，音域 {user_feat['pitchRangeSt']} 半音，时长 {user_feat['durationMs']}ms）；因缺少同句示范对照，仅作可视化观察，不做通过判定。")
+        pitch_analysis = {
+            "verdict": "insufficient_evidence",
+            "summary": f"已测得有效音域 {user_feat['pitchRangeSt']} 半音（无示范参考，暂不判定音调匹配）。",
+        }
+        duration_analysis = {
+            "verdict": "insufficient_evidence",
+            "durationMs": user_feat["durationMs"],
+            "summary": f"录音有效时长 {user_feat['durationMs']}ms（无示范参考，暂不判定拍长）。",
+        }
     else:
         if quality.get("warning"):
             observations.append(quality["warning"])
 
-        pr = user_feat["pitchRangeSt"]
-        if pr < 2.2:
-            verdict = "review_suggested"
+        # 1. Directional Pitch Contour Analysis
+        pitch_analysis = compare_pitch_contours(
+            user_feat["curve"],
+            ref_feat["curve"],
+            user_feat["pitchRangeSt"],
+            ref_feat["pitchRangeSt"],
+            lang,
+        )
+        observations.append("【音高走势】" + pitch_analysis["summary"])
+
+        # 2. Independent Duration / Rhythm Analysis (preserving original unwarped duration!)
+        dur_ratio = round(user_feat["durationMs"] / max(1, ref_feat["durationMs"]), 2)
+        dur_verdict = "clear"
+        if dur_ratio < 0.72:
+            dur_verdict = "review_suggested"
             if lang == "ja":
-                observations.append(f"语调起伏偏平（有效音域 {pr} 半音），日语高低音调落差不够明显，建议对照示范曲线把降调核落下去。")
+                dur_msg = f"总时长偏短（示范比 {dur_ratio:.2f}x），可能存在长音（ー）或促音（っ）拍长不足。"
             else:
-                observations.append(f"语调起伏偏平（有效音域 {pr} 半音），英语重音峰与弱读对比偏弱，可适当拉大重读词的高低与音量落差。")
+                dur_msg = f"语速偏快（示范比 {dur_ratio:.2f}x），重读元音可能被压缩。"
+        elif dur_ratio > 1.48:
+            dur_verdict = "review_suggested"
+            dur_msg = f"总时长偏长（示范比 {dur_ratio:.2f}x），词间停顿或拖拍偏多。"
         else:
-            observations.append(f"声音有效音域 {pr} 半音，基频起伏自然清晰。")
+            dur_msg = f"总时长比例稳健（你的 {user_feat['durationMs']}ms vs 示范 {ref_feat['durationMs']}ms，比例 {dur_ratio:.2f}x）。"
+        duration_analysis = {
+            "verdict": dur_verdict,
+            "durationMs": user_feat["durationMs"],
+            "refDurationMs": ref_feat["durationMs"],
+            "durationRatio": dur_ratio,
+            "summary": dur_msg,
+        }
+        observations.append("【时长节拍】" + dur_msg)
 
-        if ref_feat and ref_feat["durationMs"] > 150:
-            dur_ratio = round(user_feat["durationMs"] / max(1, ref_feat["durationMs"]), 2)
-            if dur_ratio < 0.72:
-                verdict = "review_suggested"
-                if lang == "ja":
-                    observations.append(f"总时长偏短（约为母语示范的 {dur_ratio:.2f}x），可能存在长音（ー）或促音（っ）拍长不足。")
-                else:
-                    observations.append(f"语速偏快（约为示范时长的 {dur_ratio:.2f}x），重读元音可能被压缩，建议放慢让重音音节更饱满。")
-            elif dur_ratio > 1.48:
-                verdict = "review_suggested"
-                observations.append(f"总时长偏长（约为示范的 {dur_ratio:.2f}x），词间停顿或拖音偏多，可尝试把短语连成一口气。")
-            else:
-                observations.append(f"整体语速与节拍比例稳健（示范比 {dur_ratio:.2f}x）。")
-
-            if ref_feat["pitchRangeSt"] > 3.5 and pr < ref_feat["pitchRangeSt"] * 0.55:
-                verdict = "review_suggested"
-                observations.append(f"音高动态约为母语示范（{ref_feat['pitchRangeSt']} 半音）的一半，可点「原声 vs 示范连播」对照起伏。")
+        # Combine conservatively: BOTH pitch and duration must be clear; spectral phoneme drills NEVER auto-certify phoneme correctness!
+        if pitch_analysis["verdict"] == "insufficient_evidence":
+            verdict = "insufficient_evidence"
+        elif pitch_analysis["verdict"] == "review_suggested" or dur_verdict == "review_suggested":
+            verdict = "review_suggested"
         else:
-            dur_ratio = 0.0
+            verdict = "clear"
+
+    if phoneme_notice:
+        observations.append(phoneme_notice)
 
     report: dict[str, Any] = {
         "available": True,
@@ -247,10 +416,14 @@ def analyze_acoustic_pair(
         "medianF0Hz": user_feat["medianF0Hz"],
         "pitchRangeSt": user_feat["pitchRangeSt"],
         "quality": quality,
+        "pitchAnalysis": pitch_analysis,
+        "durationAnalysis": duration_analysis,
+        "phonemeStatus": "not_evaluated" if drill_category == "minimal_pair" else "prosody_only",
+        "phonemeNotice": phoneme_notice,
         "userCurve": user_feat["curve"],
         "observations": observations,
     }
-    if ref_feat and len(ref_feat["curve"]) >= 4:
+    if has_valid_ref:
         report["refDurationMs"] = ref_feat["durationMs"]
         report["durationRatio"] = round(user_feat["durationMs"] / max(1, ref_feat["durationMs"]), 2)
         report["refPitchRangeSt"] = ref_feat["pitchRangeSt"]

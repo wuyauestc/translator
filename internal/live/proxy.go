@@ -24,9 +24,12 @@ var upgrader = websocket.Upgrader{
 }
 
 type clientMsg struct {
-	Type string `json:"type"` // audio | text | end_turn | interrupt
-	Data string `json:"data"`
-	Text string `json:"text"`
+	Type string  `json:"type"` // audio | text | end_turn | interrupt
+	Data string  `json:"data"`
+	Text string  `json:"text"`
+	T0Ms float64 `json:"t0Ms,omitempty"`
+	T1Ms float64 `json:"t1Ms,omitempty"`
+	Mode string  `json:"mode,omitempty"`
 }
 
 type Relay struct {
@@ -123,12 +126,13 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // runLocalLive bridges browser /ws/live directly to the 100% local MLX voice server (127.0.0.1:3891/ws/live)
 // with zero external network traffic and instant <150ms barge-in cancellation.
 func (r *Relay) runLocalLive(clientConn *websocket.Conn, sendToClient func(any) error, lCfg config.LocalConfig, targetLang, accent, sysPrompt string) {
-	base := strings.TrimRight(lCfg.BaseURL, "/")
-	if base == "" {
-		base = "http://127.0.0.1:3891"
+	base, err := coach.ValidateLoopbackBaseURL(lCfg.BaseURL)
+	if err != nil {
+		_ = sendToClient(map[string]any{"type": "error", "error": err.Error()})
+		return
 	}
 	wsBase := strings.Replace(strings.Replace(base, "https://", "wss://", 1), "http://", "ws://", 1)
-	localDialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
+	localDialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second, Proxy: nil}
 	upstream, resp, err := localDialer.Dial(wsBase+"/ws/live", nil)
 	if err != nil {
 		detail := err.Error()

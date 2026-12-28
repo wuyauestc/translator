@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"echotalk/internal/coach"
@@ -24,6 +25,16 @@ import (
 //go:embed ui/*
 var uiFS embed.FS
 
+type verifiedAcousticEval struct {
+	ID            string
+	Lang          string
+	Category      string
+	Verdict       string // clear | review_suggested | insufficient_evidence
+	QualityOK     bool
+	PhonemeStatus string // not_evaluated | prosody_only
+	CreatedAt     int64
+}
+
 type Server struct {
 	cfgStore        *config.Store
 	vocabStore      *vocab.Store
@@ -32,6 +43,8 @@ type Server struct {
 	analyzer        *coach.Analyzer
 	tts             *coach.TTSService
 	liveRelay       *live.Relay
+	evalMu          sync.Mutex
+	verifiedEvals   map[string]verifiedAcousticEval
 }
 
 func New(cfgStore *config.Store, vocabStore *vocab.Store, reflectionStore *reflection.Store, profileStore *profile.Store, analyzer *coach.Analyzer, tts *coach.TTSService, liveRelay *live.Relay) *Server {
@@ -43,7 +56,36 @@ func New(cfgStore *config.Store, vocabStore *vocab.Store, reflectionStore *refle
 		analyzer:        analyzer,
 		tts:             tts,
 		liveRelay:       liveRelay,
+		verifiedEvals:   make(map[string]verifiedAcousticEval),
 	}
+}
+
+func (s *Server) registerVerifiedEval(lang, category string, rep *coach.AcousticReport) string {
+	if rep == nil || !rep.Available {
+		return ""
+	}
+	id := fmt.Sprintf("eval_%d", time.Now().UnixNano())
+	rep.EvaluationID = id
+	s.evalMu.Lock()
+	defer s.evalMu.Unlock()
+	if len(s.verifiedEvals) > 500 {
+		cutoff := time.Now().Add(-2 * time.Hour).UnixMilli()
+		for k, v := range s.verifiedEvals {
+			if v.CreatedAt < cutoff {
+				delete(s.verifiedEvals, k)
+			}
+		}
+	}
+	s.verifiedEvals[id] = verifiedAcousticEval{
+		ID:            id,
+		Lang:          lang,
+		Category:      category,
+		Verdict:       rep.Verdict,
+		QualityOK:     rep.Quality.OK,
+		PhonemeStatus: rep.PhonemeStatus,
+		CreatedAt:     time.Now().UnixMilli(),
+	}
+	return id
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -71,6 +113,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/profile", s.handleProfile)
 	mux.HandleFunc("/api/profile/reformulate", s.handleProfileReformulate)
 	mux.HandleFunc("/api/profile/drill", s.handleProfileDrill)
+	mux.HandleFunc("/api/profile/review", s.handleProfileReview)
 	mux.HandleFunc("/api/models/gemini", s.handleListGeminiModels)
 	mux.HandleFunc("/api/coach/turn", s.handleCoachTurn)
 	mux.HandleFunc("/api/coach/shadow", s.handleShadow)
@@ -103,6 +146,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
 			writeErr(w, http.StatusBadRequest, "设置格式错误")
 			return
+		}
+		if strings.TrimSpace(next.Local.BaseURL) != "" {
+			if _, err := coach.ValidateLoopbackBaseURL(next.Local.BaseURL); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		saved, err := s.cfgStore.Save(next)
 		if err != nil {
@@ -153,6 +202,7 @@ func (s *Server) handleAcousticAnalyze(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.registerVerifiedEval(req.Lang, req.DrillCategory, &rep)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
 }
 
@@ -185,19 +235,23 @@ func (s *Server) handleProfileReformulate(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Lang   string `json:"lang"`
-		Target string `json:"target"`
+		Lang             string `json:"lang"`
+		Target           string `json:"target"`
+		SpokenTranscript string `json:"spokenTranscript"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
+	matched := false
 	if s.profileStore != nil {
-		s.profileStore.MarkReformulated(req.Lang, req.Target)
+		matched = s.profileStore.MarkReformulated(req.Lang, req.Target, req.SpokenTranscript)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reformulated": matched})
 }
 
+// handleProfileDrill strictly separates listening discrimination from speaking evidence,
+// verifies speaking evaluationId on the server, never trusts frontend booleans, and enforces idempotency!
 func (s *Server) handleProfileDrill(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -207,18 +261,82 @@ func (s *Server) handleProfileDrill(w http.ResponseWriter, r *http.Request) {
 		Lang           string `json:"lang"`
 		Skill          string `json:"skill"`
 		Example        string `json:"example"`
+		QuizID         string `json:"quizId"`
 		ListeningTotal int    `json:"listeningTotal"`
 		ListeningRight int    `json:"listeningRight"`
-		SpeakingPassed bool   `json:"speakingPassed"`
+		EvaluationID   string `json:"evaluationId"`
+		SpeakingStatus string `json:"speakingStatus"` // not_attempted | insufficient_evidence | review_suggested | clear
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	if s.profileStore != nil {
-		s.profileStore.RecordDrillOutcome(req.Lang, req.Skill, req.Example, req.ListeningTotal, req.ListeningRight, req.SpeakingPassed)
+	if s.profileStore == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
+	recordedListening := false
+	if req.ListeningTotal > 0 {
+		recordedListening = s.profileStore.RecordListeningDrill(req.QuizID, req.ListeningTotal, req.ListeningRight)
+	}
+
+	recordedSpeaking := false
+	duplicateSpeaking := false
+	speakingReason := ""
+
+	switch {
+	case req.SpeakingStatus == "" || req.SpeakingStatus == "not_attempted":
+		speakingReason = "未进行开口录音，未写入发音档案"
+	case req.SpeakingStatus == "insufficient_evidence":
+		speakingReason = "本次录音证据不足，禁止写入发音弱项"
+	case strings.TrimSpace(req.EvaluationID) == "":
+		speakingReason = "缺少后端核验的声学评测 ID，禁止写入发音档案"
+	default:
+		s.evalMu.Lock()
+		ev, ok := s.verifiedEvals[req.EvaluationID]
+		s.evalMu.Unlock()
+		if !ok {
+			speakingReason = "声学评测 ID 无效或已过期，未写入发音档案"
+		} else if !ev.QualityOK || ev.Verdict == "insufficient_evidence" {
+			speakingReason = "后端核验结果为证据不足，未写入发音档案"
+		} else if ev.PhonemeStatus == "not_evaluated" {
+			speakingReason = "该专项属于频谱/共振峰音素对比（当前 L3 引擎仅测 F0 走势与时长，暂不自动写入音素弱项）"
+		} else {
+			recordedSpeaking, duplicateSpeaking = s.profileStore.RecordVerifiedSpeakingDrill(req.Lang, req.Skill, req.Example, ev.ID, ev.Verdict)
+			if duplicateSpeaking {
+				speakingReason = "该次声学评测已记录过（幂等防重复计数）"
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"recordedListening": recordedListening,
+		"recordedSpeaking":  recordedSpeaking,
+		"duplicateSpeaking": duplicateSpeaking,
+		"speakingReason":    speakingReason,
+	})
+}
+
+func (s *Server) handleProfileReview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ID     string `json:"id"`
+		Action string `json:"action"` // confirm | delete
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	ok := false
+	if s.profileStore != nil {
+		ok = s.profileStore.ReviewLegacySkill(req.ID, req.Action)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok})
 }
 
 func (s *Server) handleListGeminiModels(w http.ResponseWriter, r *http.Request) {
@@ -444,8 +562,9 @@ func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
 		if lang == "" {
 			lang = req.TargetLang
 		}
-		// 1. Detect autonomous recall of previously tracked bridge expressions!
-		recalled := s.profileStore.DetectAutonomousRecall(lang, res.VerbatimTranscript)
+		// 1. Detect autonomous recall of previously tracked DUE bridge expressions (whole-word + cross-session!)
+		sessionID := time.Now().Format("2006-01-02")
+		recalled := s.profileStore.DetectAutonomousRecall(lang, res.VerbatimTranscript, sessionID)
 		if len(recalled) > 0 {
 			res.RecalledTargets = recalled
 		}
@@ -456,7 +575,7 @@ func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
 		// 3. Record pronunciation observations ONLY when EvidenceLevel >= L2!
 		if res.EvidenceLevel == "L2" || res.EvidenceLevel == "L3" || res.EvidenceLevel == "L4" {
 			for _, iss := range res.PronunciationIssues {
-				s.profileStore.RecordPronunciationObservation(lang, iss.IssueType, iss.Word, iss.Tip, res.EvidenceLevel, true)
+				s.profileStore.RecordPronunciationObservation(lang, iss.IssueType, iss.Word, iss.Tip, res.EvidenceLevel, "", true)
 			}
 		}
 	}
@@ -645,15 +764,28 @@ func (s *Server) handleTestEngine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
+	// Unified OfflineStrict policy: NEVER let /api/test-engine bypass saved OfflineStrict!
+	savedCfg := s.cfgStore.Get()
+	testCfg := req.Settings
+	if savedCfg.OfflineStrict {
+		testCfg.OfflineStrict = true
+		testCfg.Engine = "local"
+	}
+	if testCfg.OfflineStrict || testCfg.Engine == "local" {
+		if _, err := coach.ValidateLoopbackBaseURL(testCfg.Local.BaseURL); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	res, err := s.analyzer.AnalyzeTurn(ctx, coach.TurnRequest{
 		Transcript: "Today I want to 练习一下 ordering ramen in Japanese.",
 		TargetLang: "en",
 		Level:      "intermediate",
 		ScenarioID: "daily_chat",
-	}, req.Settings)
+	}, testCfg)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

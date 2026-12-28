@@ -271,8 +271,14 @@ window.EchoAudio = (function () {
     }
   }
 
-  // Broadcast TTS player with pitch-preserved slow speed & smart Chrome/macOS fallback
+  // Broadcast TTS player with pitch-preserved slow speed & strict offline anti-leakage guard
   let activeAudioEl = null;
+  let globalOfflineStrict = false;
+
+  function setOfflineStrict(enabled) {
+    globalOfflineStrict = Boolean(enabled);
+  }
+
   function stopTTS() {
     if (activeAudioEl) {
       try { activeAudioEl.pause(); activeAudioEl.src = ''; } catch (_) {}
@@ -281,10 +287,11 @@ window.EchoAudio = (function () {
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   }
 
-  async function speakTTS({ text, lang = 'en', accent = 'us', rate = 1.0, slow = false } = {}) {
+  async function speakTTS({ text, lang = 'en', accent = 'us', rate = 1.0, slow = false, offlineStrict } = {}) {
     const clean = String(text || '').trim();
-    if (!clean) return;
+    if (!clean) return { ok: false, reason: 'empty' };
     stopTTS();
+    const strict = typeof offlineStrict === 'boolean' ? offlineStrict : globalOfflineStrict;
     const finalRate = slow ? Math.max(0.68, Number((rate * 0.75).toFixed(2))) : rate;
     try {
       const url = `/api/tts?lang=${encodeURIComponent(lang)}&accent=${encodeURIComponent(accent)}&text=${encodeURIComponent(clean.slice(0, 320))}`;
@@ -298,8 +305,15 @@ window.EchoAudio = (function () {
         audio.onerror = () => reject(new Error('tts play error'));
         audio.play().catch(reject);
       });
-      return;
+      return { ok: true, backend: 'api-tts' };
     } catch (_) {}
+
+    // Phase 2.5 Strict Offline Anti-Leakage:
+    // Under OfflineStrict, NEVER fall back to browser speechSynthesis cloud/non-local voices!
+    // (Local Go /api/tts already uses local-kokoro -> offline macOS `say` directly.)
+    if (strict) {
+      return { ok: false, blockedOffline: true, reason: 'offline_strict_no_browser_fallback' };
+    }
 
     if ('speechSynthesis' in window) {
       await new Promise((resolve) => {
@@ -316,11 +330,13 @@ window.EchoAudio = (function () {
         u.onerror = resolve;
         window.speechSynthesis.speak(u);
       });
+      return { ok: true, backend: 'browser-speech-synthesis' };
     }
+    return { ok: false, reason: 'unavailable' };
   }
 
   // Sequentially play user's original recording -> 380ms pause -> standard native TTS for ear training
-  async function compareSelfAndTTS({ selfAudioUrl, text, lang = 'en', accent = 'us', rate = 1.0, onPhase } = {}) {
+  async function compareSelfAndTTS({ selfAudioUrl, text, lang = 'en', accent = 'us', rate = 1.0, offlineStrict, onPhase } = {}) {
     stopTTS();
     if (selfAudioUrl) {
       if (onPhase) onPhase('self');
@@ -337,7 +353,7 @@ window.EchoAudio = (function () {
     }
     if (text) {
       if (onPhase) onPhase('std');
-      await speakTTS({ text, lang, accent, rate });
+      await speakTTS({ text, lang, accent, rate, offlineStrict });
     }
     if (onPhase) onPhase('done');
   }
@@ -389,6 +405,7 @@ window.EchoAudio = (function () {
     encodeWAV,
     PCMPlayer,
     MicCapture,
+    setOfflineStrict,
     speakTTS,
     compareSelfAndTTS,
     stopTTS

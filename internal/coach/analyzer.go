@@ -66,28 +66,55 @@ type AcousticPoint struct {
 }
 
 type AcousticQuality struct {
-	OK          bool    `json:"ok"`
-	SnrDB       float64 `json:"snrDb"`
-	Clipped     bool    `json:"clipped"`
-	DurationMs  int     `json:"durationMs"`
-	VoicedRatio float64 `json:"voicedRatio"`
-	Warning     string  `json:"warning,omitempty"`
+	OK             bool    `json:"ok"`
+	SnrDB          float64 `json:"snrDb"`
+	Clipped        bool    `json:"clipped"`
+	SevereClipping bool    `json:"severeClipping,omitempty"`
+	DurationMs     int     `json:"durationMs"`
+	VoicedRatio    float64 `json:"voicedRatio"`
+	Warning        string  `json:"warning,omitempty"`
+}
+
+type PitchAnalysis struct {
+	Verdict        string   `json:"verdict"` // clear | review_suggested | insufficient_evidence
+	OverlapBins    int      `json:"overlapBins,omitempty"`
+	Correlation    *float64 `json:"correlation,omitempty"`
+	MaeSt          *float64 `json:"maeSt,omitempty"`
+	UserTrend      string   `json:"userTrend,omitempty"`
+	RefTrend       string   `json:"refTrend,omitempty"`
+	DirectionMatch *bool    `json:"directionMatch,omitempty"`
+	PeakOffset     *float64 `json:"peakOffset,omitempty"`
+	ValleyOffset   *float64 `json:"valleyOffset,omitempty"`
+	Summary        string   `json:"summary"`
+}
+
+type DurationAnalysis struct {
+	Verdict       string  `json:"verdict"` // clear | review_suggested | insufficient_evidence
+	DurationMs    int     `json:"durationMs"`
+	RefDurationMs int     `json:"refDurationMs,omitempty"`
+	DurationRatio float64 `json:"durationRatio,omitempty"`
+	Summary       string  `json:"summary"`
 }
 
 type AcousticReport struct {
-	Available       bool            `json:"available"`
-	EvidenceLevel   string          `json:"evidenceLevel"` // L3 when Praat F0/duration measured
-	Verdict         string          `json:"verdict"`       // clear | review_suggested | insufficient_evidence
-	DurationMs      int             `json:"durationMs"`
-	RefDurationMs   int             `json:"refDurationMs,omitempty"`
-	DurationRatio   float64         `json:"durationRatio,omitempty"`
-	MedianF0Hz      float64         `json:"medianF0Hz,omitempty"`
-	PitchRangeSt    float64         `json:"pitchRangeSt,omitempty"`
-	RefPitchRangeSt float64         `json:"refPitchRangeSt,omitempty"`
-	Quality         AcousticQuality `json:"quality"`
-	UserCurve       []AcousticPoint `json:"userCurve"`
-	RefCurve        []AcousticPoint `json:"refCurve,omitempty"`
-	Observations    []string        `json:"observations"`
+	Available        bool              `json:"available"`
+	EvaluationID     string            `json:"evaluationId,omitempty"` // Server-issued verified ID for idempotent profile recording
+	EvidenceLevel    string            `json:"evidenceLevel"`          // L3 when Praat F0/duration measured
+	Verdict          string            `json:"verdict"`                // clear | review_suggested | insufficient_evidence
+	DurationMs       int               `json:"durationMs"`
+	RefDurationMs    int               `json:"refDurationMs,omitempty"`
+	DurationRatio    float64           `json:"durationRatio,omitempty"`
+	MedianF0Hz       float64           `json:"medianF0Hz,omitempty"`
+	PitchRangeSt     float64           `json:"pitchRangeSt,omitempty"`
+	RefPitchRangeSt  float64           `json:"refPitchRangeSt,omitempty"`
+	Quality          AcousticQuality   `json:"quality"`
+	PitchAnalysis    *PitchAnalysis    `json:"pitchAnalysis,omitempty"`
+	DurationAnalysis *DurationAnalysis `json:"durationAnalysis,omitempty"`
+	PhonemeStatus    string            `json:"phonemeStatus,omitempty"` // not_evaluated | prosody_only
+	PhonemeNotice    string            `json:"phonemeNotice,omitempty"`
+	UserCurve        []AcousticPoint   `json:"userCurve"`
+	RefCurve         []AcousticPoint   `json:"refCurve,omitempty"`
+	Observations     []string          `json:"observations"`
 }
 
 type TurnResponse struct {

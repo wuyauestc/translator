@@ -82,7 +82,7 @@ func TestEchoTalkServerRoutes(t *testing.T) {
 		t.Fatalf("drills failed: %d", rec.Code)
 	}
 
-	// OfflineStrict blocks external cloud model listing!
+	// OfflineStrict blocks external cloud model listing AND /api/test-engine cloud bypass!
 	cfg := cfgStore.Get()
 	cfg.OfflineStrict = true
 	_, _ = cfgStore.Save(cfg)
@@ -90,5 +90,22 @@ func TestEchoTalkServerRoutes(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/gemini", bytes.NewBufferString(`{}`)))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 under OfflineStrict, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Non-loopback local.baseUrl MUST be rejected (HTTP 400)!
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewBufferString(`{"offlineStrict":true,"engine":"local","local":{"baseUrl":"https://evil.example.com:3891"}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-loopback local.baseUrl, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Unattempted drill save (NO recording / NO verified evalID) MUST NOT write ANY pronunciation weakness!
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/profile/drill", bytes.NewBufferString(`{"lang":"en","skill":"英语咬舌音 /θ/ vs /s/","example":"think","speakingStatus":"not_attempted"}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"recordedSpeaking":false`) {
+		t.Fatalf("unattempted drill must not record speaking: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(profStore.Snapshot().PronunciationSkills) != 0 {
+		t.Fatalf("unattempted drill polluted PronunciationSkills: %+v", profStore.Snapshot().PronunciationSkills)
 	}
 }
