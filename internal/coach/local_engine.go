@@ -1,0 +1,337 @@
+package coach
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"echotalk/internal/config"
+)
+
+type LocalStatus struct {
+	Running        bool           `json:"running"`
+	BaseURL        string         `json:"baseUrl"`
+	Device         string         `json:"device,omitempty"`
+	State          string         `json:"state,omitempty"`
+	LLMModel       string         `json:"llmModel,omitempty"`
+	WhisperModel   string         `json:"whisperModel,omitempty"`
+	TTSEngine      string         `json:"ttsEngine,omitempty"`
+	AcousticEngine string         `json:"acousticEngine,omitempty"`
+	MemoryMB       map[string]any `json:"memoryMb,omitempty"`
+	Error          string         `json:"error,omitempty"`
+}
+
+type AcousticAnalyzeRequest struct {
+	UserAudioBase64 string `json:"userAudioBase64"`
+	RefText         string `json:"refText"`
+	Lang            string `json:"lang"`
+	Accent          string `json:"accent"`
+}
+
+type localASRSegment struct {
+	Start     float64 `json:"start"`
+	End       float64 `json:"end"`
+	Text      string  `json:"text"`
+	Lang      string  `json:"lang"`
+	Uncertain bool    `json:"uncertain"`
+}
+
+type localASRResponse struct {
+	OK                 bool              `json:"ok"`
+	VerbatimTranscript string            `json:"verbatimTranscript"`
+	DetectedLang       string            `json:"detectedLang"`
+	HasChineseBridge   bool              `json:"hasChineseBridge"`
+	Segments           []localASRSegment `json:"segments"`
+	LatencyMs          int64             `json:"latencyMs"`
+	Error              string            `json:"error"`
+}
+
+func localBaseURL(lCfg config.LocalConfig) string {
+	base := strings.TrimRight(strings.TrimSpace(lCfg.BaseURL), "/")
+	if base == "" {
+		return "http://127.0.0.1:3891"
+	}
+	return base
+}
+
+// localHTTPClient talks directly to 127.0.0.1 without ever going through an external proxy.
+func localHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+}
+
+func (a *Analyzer) doLocalJSON(ctx context.Context, method, endpoint string, body any, timeout time.Duration, out any) error {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := localHTTPClient(timeout).Do(req)
+	if err != nil {
+		return fmt.Errorf("本地离线引擎未连接 (%s): %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(data))
+		if len(snippet) > 220 {
+			snippet = snippet[:220]
+		}
+		return fmt.Errorf("本地引擎返回 HTTP %d: %s", resp.StatusCode, snippet)
+	}
+	return json.Unmarshal(data, out)
+}
+
+func (a *Analyzer) CheckLocalStatus(ctx context.Context, lCfg config.LocalConfig) LocalStatus {
+	base := localBaseURL(lCfg)
+	var st LocalStatus
+	st.BaseURL = base
+	if err := a.doLocalJSON(ctx, http.MethodGet, base+"/health", nil, 3*time.Second, &st); err != nil {
+		st.Running = false
+		st.Error = err.Error()
+		return st
+	}
+	st.Running = true
+	st.BaseURL = base
+	return st
+}
+
+func (a *Analyzer) callLocalChatJSON(ctx context.Context, lCfg config.LocalConfig, task, sysMsg, prompt string, temp float64, maxTokens int, out any) (string, error) {
+	base := localBaseURL(lCfg)
+	payload := map[string]any{
+		"task":         task,
+		"model":        lCfg.LLMModel,
+		"systemPrompt": sysMsg,
+		"prompt":       prompt,
+		"temperature":  temp,
+		"maxTokens":    maxTokens,
+	}
+	var resp struct {
+		OK     bool   `json:"ok"`
+		Text   string `json:"text"`
+		Model  string `json:"model"`
+		Error  string `json:"error"`
+	}
+	if err := a.doLocalJSON(ctx, http.MethodPost, base+"/chat/json", payload, 90*time.Second, &resp); err != nil {
+		return "", err
+	}
+	if !resp.OK {
+		return "", errors.New(resp.Error)
+	}
+	if err := json.Unmarshal(extractJSONObject(resp.Text), out); err != nil {
+		return "", fmt.Errorf("本地模型 JSON 解析失败: %w", err)
+	}
+	m := resp.Model
+	if m == "" {
+		m = lCfg.LLMModel
+	}
+	return "local:" + m, nil
+}
+
+// AnalyzeAcoustic sends user audio (+ optional reference text for TTS reference synthesis)
+// to the local Praat F0/duration/quality acoustic analyzer. Works in BOTH offline and cloud modes!
+func (a *Analyzer) AnalyzeAcoustic(ctx context.Context, req AcousticAnalyzeRequest, cfg config.Settings) (AcousticReport, error) {
+	if strings.TrimSpace(req.UserAudioBase64) == "" {
+		return AcousticReport{}, errors.New("缺少用户录音音频")
+	}
+	base := localBaseURL(cfg.Local)
+	accent := req.Accent
+	if accent == "" {
+		accent = cfg.EnglishAccent
+	}
+	payload := map[string]any{
+		"audioBase64": stripDataURLPrefix(req.UserAudioBase64),
+		"refText":     strings.TrimSpace(req.RefText),
+		"lang":        defaultLang(req.Lang),
+		"accent":      accent,
+	}
+	var resp struct {
+		OK     bool           `json:"ok"`
+		Report AcousticReport `json:"report"`
+		Error  string         `json:"error"`
+	}
+	if err := a.doLocalJSON(ctx, http.MethodPost, base+"/acoustic/analyze", payload, 25*time.Second, &resp); err != nil {
+		return AcousticReport{}, err
+	}
+	if !resp.OK {
+		return AcousticReport{}, errors.New(resp.Error)
+	}
+	return resp.Report, nil
+}
+
+func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg config.Settings, hasAudio bool) (TurnResponse, error) {
+	base := localBaseURL(cfg.Local)
+	verbatim := strings.TrimSpace(req.Transcript)
+	var asrSegs []localASRSegment
+	var acoustic *AcousticReport
+
+	if hasAudio {
+		// 1. Run local MLX-Whisper ASR preserving code-switching & segment boundaries
+		var asrResp localASRResponse
+		if err := a.doLocalJSON(ctx, http.MethodPost, base+"/asr", map[string]any{
+			"audioBase64":  stripDataURLPrefix(req.AudioBase64),
+			"targetLang":   req.TargetLang,
+			"whisperModel": cfg.Local.WhisperModel,
+		}, 45*time.Second, &asrResp); err != nil {
+			return TurnResponse{}, fmt.Errorf("本地离线语音识别失败（请确认已启动 local-engine）：%w", err)
+		}
+		if strings.TrimSpace(asrResp.VerbatimTranscript) != "" {
+			verbatim = strings.TrimSpace(asrResp.VerbatimTranscript)
+		}
+		asrSegs = asrResp.Segments
+
+		// 2. Run real objective Praat acoustic measurement (F0 semitone contour, duration, SNR/clipping)
+		if rep, err := a.AnalyzeAcoustic(ctx, AcousticAnalyzeRequest{
+			UserAudioBase64: req.AudioBase64,
+			Lang:            req.TargetLang,
+			Accent:          cfg.EnglishAccent,
+		}, cfg); err == nil && rep.Available {
+			acoustic = &rep
+		}
+	}
+
+	if verbatim == "" {
+		return TurnResponse{}, errors.New("未识别到清晰语音，请靠近麦克风重试")
+	}
+
+	// Build grounded prompt combining verbatim transcript + objective L3 acoustic measurements (never hallucinate!)
+	reqCopy := req
+	reqCopy.Transcript = verbatim
+	prompt := buildCoachPrompt(reqCopy, false)
+
+	var evidenceBuf strings.Builder
+	evidenceBuf.WriteString("\n\n[LOCAL OBJECTIVE EVIDENCE — STRICTLY GROUND YOUR FEEDBACK IN THIS DATA]\n")
+	evidenceBuf.WriteString(fmt.Sprintf("- Verbatim ASR transcript (preserve any mixed Chinese): %q\n", verbatim))
+	if len(asrSegs) > 0 {
+		for _, s := range asrSegs {
+			flag := ""
+			if s.Uncertain {
+				flag = " [UNCERTAIN - SKIP PRONUNCIATION CRITIQUE]"
+			}
+			evidenceBuf.WriteString(fmt.Sprintf("  * %.2f-%.2fs [%s]: %q%s\n", s.Start, s.End, s.Lang, s.Text, flag))
+		}
+	}
+	if acoustic != nil && acoustic.Available {
+		evidenceBuf.WriteString(fmt.Sprintf("- Praat Acoustic Measurement (L3): duration=%dms, voicedRatio=%.2f, medianF0=%.1fHz, pitchRange=%.1f semitones, snr=%.1fdB, clipped=%v, verdict=%s\n",
+			acoustic.DurationMs, acoustic.Quality.VoicedRatio, acoustic.MedianF0Hz, acoustic.PitchRangeSt, acoustic.Quality.SnrDB, acoustic.Quality.Clipped, acoustic.Verdict))
+		if len(acoustic.Observations) > 0 {
+			evidenceBuf.WriteString("- Acoustic observations: " + strings.Join(acoustic.Observations, " | ") + "\n")
+		}
+		evidenceBuf.WriteString("RULE: Since you did NOT hear raw phoneme formants directly, do NOT invent fake phoneme errors or a numeric percentage score (leave pronunciationScore=0 unless acoustic evidence supports an observation). Comment ONLY on measurable rhythm/pitch range/duration from the acoustic evidence plus phrasing, nuance, and code-switching!\n")
+	}
+	prompt += evidenceBuf.String()
+
+	var out TurnResponse
+	engine, err := a.callLocalChatJSON(ctx, cfg.Local, "coach", "You are EchoTalk's Wise Language Mentor. Return strictly valid JSON.", prompt, 0.3, 1400, &out)
+	if err != nil {
+		return TurnResponse{}, err
+	}
+
+	out.VerbatimTranscript = verbatim
+	if strings.TrimSpace(out.UserHeard) == "" {
+		out.UserHeard = verbatim
+	}
+	if out.DetectedTargetLang == "" {
+		out.DetectedTargetLang = defaultLang(req.TargetLang)
+	}
+	out.EngineUsed = engine
+	out.Acoustic = acoustic
+	// Honest scoring: local text+Praat pipeline provides L3 acoustic evidence without fabricated arbitrary % scores
+	out.PronunciationScore = 0
+	out.AccuracyScore = 0
+	out.FluencyScore = 0
+	out.IntonationScore = 0
+	if acoustic != nil && acoustic.Available {
+		out.AudioAnalyzed = true
+		out.EvidenceLevel = "L3"
+		out.EvidenceLabel = "L3 本地声学测量 (Praat F0/时长) + 智者剖析"
+		out.PronunciationStatus = acoustic.Verdict
+		if strings.TrimSpace(out.PronunciationSummary) == "" && len(acoustic.Observations) > 0 {
+			out.PronunciationSummary = strings.Join(acoustic.Observations, "；")
+		}
+	} else {
+		out.AudioAnalyzed = false
+		if hasAudio {
+			out.EvidenceLevel = "L1"
+			out.EvidenceLabel = "L1 本地 Whisper 转写 + 智者表达剖析"
+		} else {
+			out.EvidenceLevel = "L0"
+			out.EvidenceLabel = "L0 本地文本表达剖析（未做声学评测）"
+		}
+		out.PronunciationStatus = "none"
+	}
+	return out, nil
+}
+
+func (a *Analyzer) evaluateShadowingLocal(ctx context.Context, req ShadowRequest, cfg config.Settings, hasAudio bool) (ShadowResponse, error) {
+	if !hasAudio {
+		return ShadowResponse{
+			Score:         0,
+			EvidenceLevel: "L0",
+			EvidenceLabel: "L0 缺少录音",
+			Feedback:      "请先点击录音并朗读参考句。",
+			EngineUsed:    "local",
+		}, nil
+	}
+	base := localBaseURL(cfg.Local)
+	// 1. Acoustic F0 + duration comparison against synthesized native reference audio!
+	rep, err := a.AnalyzeAcoustic(ctx, AcousticAnalyzeRequest{
+		UserAudioBase64: req.AudioBase64,
+		RefText:         req.TargetSentence,
+		Lang:            req.TargetLang,
+		Accent:          cfg.EnglishAccent,
+	}, cfg)
+	if err != nil {
+		return ShadowResponse{}, fmt.Errorf("本地声学对比失败（请确认已启动 local-engine）：%w", err)
+	}
+
+	// 2. Local Whisper verbatim check
+	heard := strings.TrimSpace(req.Transcript)
+	var asrResp localASRResponse
+	if aErr := a.doLocalJSON(ctx, http.MethodPost, base+"/asr", map[string]any{
+		"audioBase64":  stripDataURLPrefix(req.AudioBase64),
+		"targetLang":   req.TargetLang,
+		"whisperModel": cfg.Local.WhisperModel,
+	}, 30*time.Second, &asrResp); aErr == nil && strings.TrimSpace(asrResp.VerbatimTranscript) != "" {
+		heard = strings.TrimSpace(asrResp.VerbatimTranscript)
+	}
+
+	passed := rep.Verdict == "clear" && rep.Quality.OK
+	fb := "已完成本地 Praat 声学曲线（F0 相对半音 + 时长）对比。"
+	if len(rep.Observations) > 0 {
+		fb = strings.Join(rep.Observations, " ")
+	}
+	return ShadowResponse{
+		Score:         0, // Honest L3 evidence: show objective acoustic curves & 3-state verdict rather than uncalibrated %
+		Passed:        passed,
+		AudioAnalyzed: true,
+		EvidenceLevel: "L3",
+		EvidenceLabel: "L3 本地 Praat F0/时长声学实测",
+		HeardAs:       heard,
+		Feedback:      fb,
+		Issues:        []PronunciationIssue{},
+		Acoustic:      &rep,
+		EngineUsed:    "local:praat+whisper",
+	}, nil
+}

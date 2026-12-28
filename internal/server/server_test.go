@@ -11,6 +11,7 @@ import (
 	"echotalk/internal/coach"
 	"echotalk/internal/config"
 	"echotalk/internal/live"
+	"echotalk/internal/profile"
 	"echotalk/internal/reflection"
 	"echotalk/internal/vocab"
 )
@@ -20,7 +21,8 @@ func TestEchoTalkServerRoutes(t *testing.T) {
 	cfgStore, _ := config.NewStore(dir)
 	vocabStore, _ := vocab.NewStore(dir)
 	refStore, _ := reflection.NewStore(dir)
-	srv := New(cfgStore, vocabStore, refStore, coach.NewAnalyzer(nil), coach.NewTTSService(nil), live.NewRelay(cfgStore, func() string { return refStore.BuildMemoryPrompt(2) }))
+	profStore, _ := profile.NewStore(dir)
+	srv := New(cfgStore, vocabStore, refStore, profStore, coach.NewAnalyzer(nil), coach.NewTTSService(nil), live.NewRelay(cfgStore, func() string { return profStore.BuildCompactMemoryPrompt("") }))
 	h := srv.Handler()
 
 	// Embedded UI serves cleanly
@@ -71,5 +73,22 @@ func TestEchoTalkServerRoutes(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/reflections", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "memorySummary") || !strings.Contains(rec.Body.String(), "下次对话时") {
 		t.Fatalf("reflections list/memory failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Drills & Structured Profile endpoints
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/drills", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ja_pitch_hashi") {
+		t.Fatalf("drills failed: %d", rec.Code)
+	}
+
+	// OfflineStrict blocks external cloud model listing!
+	cfg := cfgStore.Get()
+	cfg.OfflineStrict = true
+	_, _ = cfgStore.Save(cfg)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/models/gemini", bytes.NewBufferString(`{}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 under OfflineStrict, got %d %s", rec.Code, rec.Body.String())
 	}
 }

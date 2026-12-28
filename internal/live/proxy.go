@@ -24,7 +24,7 @@ var upgrader = websocket.Upgrader{
 }
 
 type clientMsg struct {
-	Type string `json:"type"` // audio | text | end_turn
+	Type string `json:"type"` // audio | text | end_turn | interrupt
 	Data string `json:"data"`
 	Text string `json:"text"`
 }
@@ -65,7 +65,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		scenarioID = cfg.ScenarioID
 	}
 
-	if provider == "" || provider == "auto" {
+	// Strict Offline Policy: NEVER connect to any cloud live endpoint!
+	if cfg.OfflineStrict || cfg.Engine == "local" || provider == "local" {
+		provider = "local"
+	} else if provider == "" || provider == "auto" {
 		if strings.TrimSpace(cfg.Gemini.APIKey) != "" {
 			provider = "gemini"
 		} else if strings.TrimSpace(cfg.OpenAI.APIKey) != "" {
@@ -93,6 +96,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	sysPrompt := coach.BuildLiveSystemPrompt(targetLang, level, feedbackStyle, scenarioID, memorySummary)
 
 	switch provider {
+	case "local":
+		r.runLocalLive(clientConn, sendToClient, cfg.Local, targetLang, cfg.EnglishAccent, sysPrompt)
 	case "gemini":
 		if strings.TrimSpace(cfg.Gemini.APIKey) == "" {
 			_ = sendToClient(map[string]any{"type": "error", "error": "请先在「设置」填入 Gemini API Key 才能开启 Gemini Live 实时语音对话"})
@@ -110,9 +115,84 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	default:
 		_ = sendToClient(map[string]any{
 			"type":  "error",
-			"error": "全双工实时语音模式需要配置 Gemini API Key 或 OpenAI API Key。未配置 Key 时请使用「回合精听模式」免费体验！",
+			"error": "全双工实时语音模式需要配置 Gemini / OpenAI API Key，或开启「🛡 纯离线本地引擎」！",
 		})
 	}
+}
+
+// runLocalLive bridges browser /ws/live directly to the 100% local MLX voice server (127.0.0.1:3891/ws/live)
+// with zero external network traffic and instant <150ms barge-in cancellation.
+func (r *Relay) runLocalLive(clientConn *websocket.Conn, sendToClient func(any) error, lCfg config.LocalConfig, targetLang, accent, sysPrompt string) {
+	base := strings.TrimRight(lCfg.BaseURL, "/")
+	if base == "" {
+		base = "http://127.0.0.1:3891"
+	}
+	wsBase := strings.Replace(strings.Replace(base, "https://", "wss://", 1), "http://", "ws://", 1)
+	localDialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
+	upstream, resp, err := localDialer.Dial(wsBase+"/ws/live", nil)
+	if err != nil {
+		detail := err.Error()
+		if resp != nil {
+			detail = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, detail)
+		}
+		_ = sendToClient(map[string]any{
+			"type":  "error",
+			"error": "无法连接本机离线 MLX 语音引擎（127.0.0.1:3891）：" + detail + "。请先启动本地引擎。",
+		})
+		return
+	}
+	defer upstream.Close()
+
+	var upMu sync.Mutex
+	sendUp := func(v any) error {
+		upMu.Lock()
+		defer upMu.Unlock()
+		return upstream.WriteJSON(v)
+	}
+
+	if err := sendUp(map[string]any{
+		"type":         "setup",
+		"lang":         targetLang,
+		"accent":       accent,
+		"systemPrompt": sysPrompt,
+		"llmModel":     lCfg.LLMModel,
+		"whisperModel": lCfg.WhisperModel,
+		"ttsVoiceEn":   lCfg.TTSVoiceEn,
+		"ttsVoiceJa":   lCfg.TTSVoiceJa,
+	}); err != nil {
+		_ = sendToClient(map[string]any{"type": "error", "error": "本地离线引擎初始化失败：" + err.Error()})
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			_, raw, err := upstream.ReadMessage()
+			if err != nil {
+				_ = sendToClient(map[string]any{"type": "closed", "reason": err.Error()})
+				return
+			}
+			var frame map[string]any
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			_ = sendToClient(frame)
+		}
+	}()
+
+	for {
+		var msg clientMsg
+		if err := clientConn.ReadJSON(&msg); err != nil {
+			break
+		}
+		switch msg.Type {
+		case "audio", "end_turn", "text", "interrupt":
+			_ = sendUp(msg)
+		}
+	}
+	_ = upstream.Close()
+	<-done
 }
 
 func (r *Relay) runGeminiLive(clientConn *websocket.Conn, sendToClient func(any) error, dialer websocket.Dialer, gCfg config.GeminiConfig, sysPrompt string) {

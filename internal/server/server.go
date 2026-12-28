@@ -16,6 +16,7 @@ import (
 	"echotalk/internal/config"
 	"echotalk/internal/live"
 	"echotalk/internal/platform"
+	"echotalk/internal/profile"
 	"echotalk/internal/reflection"
 	"echotalk/internal/vocab"
 )
@@ -27,16 +28,18 @@ type Server struct {
 	cfgStore        *config.Store
 	vocabStore      *vocab.Store
 	reflectionStore *reflection.Store
+	profileStore    *profile.Store
 	analyzer        *coach.Analyzer
 	tts             *coach.TTSService
 	liveRelay       *live.Relay
 }
 
-func New(cfgStore *config.Store, vocabStore *vocab.Store, reflectionStore *reflection.Store, analyzer *coach.Analyzer, tts *coach.TTSService, liveRelay *live.Relay) *Server {
+func New(cfgStore *config.Store, vocabStore *vocab.Store, reflectionStore *reflection.Store, profileStore *profile.Store, analyzer *coach.Analyzer, tts *coach.TTSService, liveRelay *live.Relay) *Server {
 	return &Server{
 		cfgStore:        cfgStore,
 		vocabStore:      vocabStore,
 		reflectionStore: reflectionStore,
+		profileStore:    profileStore,
 		analyzer:        analyzer,
 		tts:             tts,
 		liveRelay:       liveRelay,
@@ -62,6 +65,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/ws/live", s.liveRelay)
 	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/scenarios", s.handleScenarios)
+	mux.HandleFunc("/api/drills", s.handleDrills)
+	mux.HandleFunc("/api/local/status", s.handleLocalStatus)
+	mux.HandleFunc("/api/acoustic/analyze", s.handleAcousticAnalyze)
+	mux.HandleFunc("/api/profile", s.handleProfile)
+	mux.HandleFunc("/api/profile/reformulate", s.handleProfileReformulate)
+	mux.HandleFunc("/api/profile/drill", s.handleProfileDrill)
 	mux.HandleFunc("/api/models/gemini", s.handleListGeminiModels)
 	mux.HandleFunc("/api/coach/turn", s.handleCoachTurn)
 	mux.HandleFunc("/api/coach/shadow", s.handleShadow)
@@ -81,12 +90,13 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		cfg := s.cfgStore.Get()
+		localReady := cfg.OfflineStrict || cfg.Engine == "local"
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
 			"settings":      cfg,
 			"dataDir":       s.cfgStore.DataDir(),
 			"detectedProxy": platform.DetectSystemProxy(),
-			"liveReady":     strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != "",
+			"liveReady":     localReady || strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != "",
 		})
 	case http.MethodPost, http.MethodPut:
 		var next config.Settings
@@ -99,10 +109,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		localReady := saved.OfflineStrict || saved.Engine == "local"
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"settings":  saved,
-			"liveReady": strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+			"liveReady": localReady || strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
 		})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -113,9 +124,110 @@ func (s *Server) handleScenarios(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scenarios": coach.Scenarios})
 }
 
+func (s *Server) handleDrills(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "drills": coach.AcousticDrills})
+}
+
+func (s *Server) handleLocalStatus(w http.ResponseWriter, r *http.Request) {
+	cfg := s.cfgStore.Get()
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+	st := s.analyzer.CheckLocalStatus(ctx, cfg.Local)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (s *Server) handleAcousticAnalyze(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req coach.AcousticAnalyzeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "音频参数错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	rep, err := s.analyzer.AnalyzeAcoustic(ctx, req, s.cfgStore.Get())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
+}
+
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	if s.profileStore == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profile": profile.Data{}})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		lang := r.URL.Query().Get("lang")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"profile":       s.profileStore.Snapshot(),
+			"compactMemory": s.profileStore.BuildCompactMemoryPrompt(lang),
+		})
+	case http.MethodDelete:
+		kind := r.URL.Query().Get("kind")
+		id := r.URL.Query().Get("id")
+		removed := s.profileStore.DeleteItem(kind, id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleProfileReformulate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Lang   string `json:"lang"`
+		Target string `json:"target"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if s.profileStore != nil {
+		s.profileStore.MarkReformulated(req.Lang, req.Target)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleProfileDrill(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Lang           string `json:"lang"`
+		Skill          string `json:"skill"`
+		Example        string `json:"example"`
+		ListeningTotal int    `json:"listeningTotal"`
+		ListeningRight int    `json:"listeningRight"`
+		SpeakingPassed bool   `json:"speakingPassed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	if s.profileStore != nil {
+		s.profileStore.RecordDrillOutcome(req.Lang, req.Skill, req.Example, req.ListeningTotal, req.ListeningRight, req.SpeakingPassed)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleListGeminiModels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfgStore.Get().OfflineStrict {
+		writeErr(w, http.StatusForbidden, "当前处于「🛡 严格纯离线模式」，已禁止访问外部云端模型接口")
 		return
 	}
 	var req struct {
@@ -287,11 +399,22 @@ func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.cfgStore.Get()
-	if cfg.EnableMentorMemory && s.reflectionStore != nil && strings.TrimSpace(req.MentorMemory) == "" {
-		req.MentorMemory = s.reflectionStore.BuildMemoryPrompt(2)
+	if cfg.EnableMentorMemory && strings.TrimSpace(req.MentorMemory) == "" {
+		var memParts []string
+		if s.profileStore != nil {
+			if pm := s.profileStore.BuildCompactMemoryPrompt(req.TargetLang); pm != "" {
+				memParts = append(memParts, pm)
+			}
+		}
+		if len(memParts) == 0 && s.reflectionStore != nil {
+			if rm := s.reflectionStore.BuildMemoryPrompt(1); rm != "" {
+				memParts = append(memParts, rm)
+			}
+		}
+		req.MentorMemory = strings.Join(memParts, "\n")
 	}
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	res, err := s.analyzer.AnalyzeTurn(ctx, req, cfg)
 	if err != nil {
@@ -299,7 +422,46 @@ func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	log.Printf("[coach] turn ok engine=%s audio=%v coachOnly=%v score=%d (%dms)", res.EngineUsed, res.AudioAnalyzed, req.CoachOnly, res.PronunciationScore, time.Since(start).Milliseconds())
+	// If cloud mode ran with raw audio and local Praat acoustic engine is running, enrich with L3 F0 curve!
+	if res.AudioAnalyzed && res.Acoustic == nil && strings.TrimSpace(req.AudioBase64) != "" {
+		aCtx, aCancel := context.WithTimeout(r.Context(), 8*time.Second)
+		if rep, aErr := s.analyzer.AnalyzeAcoustic(aCtx, coach.AcousticAnalyzeRequest{
+			UserAudioBase64: req.AudioBase64,
+			RefText:         res.NaturalRewrite,
+			Lang:            res.DetectedTargetLang,
+			Accent:          cfg.EnglishAccent,
+		}, cfg); aErr == nil && rep.Available {
+			res.Acoustic = &rep
+			res.EvidenceLevel = "L3"
+			res.EvidenceLabel = "L3 声学实测 (F0/时长) + 智者听音剖析"
+		}
+		aCancel()
+	}
+
+	// Update structured learner profile cleanly (strictly evidence-gated!)
+	if s.profileStore != nil {
+		lang := res.DetectedTargetLang
+		if lang == "" {
+			lang = req.TargetLang
+		}
+		// 1. Detect autonomous recall of previously tracked bridge expressions!
+		recalled := s.profileStore.DetectAutonomousRecall(lang, res.VerbatimTranscript)
+		if len(recalled) > 0 {
+			res.RecalledTargets = recalled
+		}
+		// 2. Register any new Chinese code-switch bridge targets into Spaced Retrieval Queue
+		for _, cs := range res.CodeSwitchFixes {
+			s.profileStore.RecordCodeSwitch(lang, cs.Chinese, cs.Target, cs.Reading, cs.Explanation)
+		}
+		// 3. Record pronunciation observations ONLY when EvidenceLevel >= L2!
+		if res.EvidenceLevel == "L2" || res.EvidenceLevel == "L3" || res.EvidenceLevel == "L4" {
+			for _, iss := range res.PronunciationIssues {
+				s.profileStore.RecordPronunciationObservation(lang, iss.IssueType, iss.Word, iss.Tip, res.EvidenceLevel, true)
+			}
+		}
+	}
+
+	log.Printf("[coach] turn ok engine=%s ev=%s audio=%v coachOnly=%v score=%d (%dms)", res.EngineUsed, res.EvidenceLevel, res.AudioAnalyzed, req.CoachOnly, res.PronunciationScore, time.Since(start).Milliseconds())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
 
@@ -325,6 +487,18 @@ func (s *Server) handleReflect(w http.ResponseWriter, r *http.Request) {
 	if s.reflectionStore != nil {
 		if saved, sErr := s.reflectionStore.Save(rec); sErr == nil {
 			rec = saved
+		}
+	}
+	if s.profileStore != nil {
+		lang := rec.TargetLang
+		if lang == "mixed" || lang == "" {
+			lang = "en"
+		}
+		for _, p := range rec.ThinkingPatterns {
+			s.profileStore.RecordPhrasingHabit(lang, p, rec.NextPracticeGoal)
+		}
+		for _, cs := range rec.CodeSwitchTop {
+			s.profileStore.RecordCodeSwitch(lang, cs.Chinese, cs.Target, cs.Reading, cs.Explanation)
 		}
 	}
 	log.Printf("[coach] reflect ok engine=%s turns=%d avg=%d (%dms)", rec.EngineUsed, rec.TurnCount, rec.AvgScore, time.Since(start).Milliseconds())
@@ -379,11 +553,18 @@ func (s *Server) handleReflections(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		cfg := s.cfgStore.Get()
+		mem := ""
+		if s.profileStore != nil {
+			mem = s.profileStore.BuildCompactMemoryPrompt("")
+		}
+		if mem == "" {
+			mem = s.reflectionStore.BuildMemoryPrompt(2)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
 			"reflections":   s.reflectionStore.List(),
 			"memoryActive":  cfg.EnableMentorMemory,
-			"memorySummary": s.reflectionStore.BuildMemoryPrompt(2),
+			"memorySummary": mem,
 		})
 	case http.MethodDelete:
 		id := r.URL.Query().Get("id")

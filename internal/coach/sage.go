@@ -200,7 +200,8 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 	if userTurns == 0 {
 		return reflection.Record{}, errors.New("请先至少说 1 句话，再让智者为你生成本轮深度复盘")
 	}
-	avgScore := 82
+	// Honest average: 0 means no verified acoustic scores in this session (NEVER fake 82!)
+	avgScore := 0
 	if scoreCount > 0 {
 		avgScore = scoreSum / scoreCount
 	}
@@ -237,6 +238,8 @@ Return STRICTLY valid JSON:
 	var engine string
 
 	switch provider {
+	case "local":
+		engine, err = a.callLocalChatJSON(ctx, cfg.Local, "reflection", "You are EchoTalk's Wise Language Mentor. Return strictly valid JSON.", prompt, 0.35, 1800, &rec)
 	case "gemini":
 		engine, err = a.callGeminiTextJSON(ctx, cfg, []string{cfg.Gemini.CoachModel, "gemini-3.8-flash", "gemini-3.5-flash-lite"}, prompt, 0.35, &rec)
 	case "openai":
@@ -262,13 +265,14 @@ Return STRICTLY valid JSON:
 		err = a.callOpenAICompatJSON(ctx, base, cfg.DeepSeek.APIKey, model, "You are a wise bilingual mentor. Return strictly valid JSON.", prompt, 0.35, &rec)
 		engine = "deepseek:" + model
 	default:
+		// Strict honesty: in free L0 mode, NEVER fabricate pronunciation roots that would pollute long-term memory!
 		rec = reflection.Record{
 			Title:              sc.Title + " · 对话小结",
-			SageLetter:         "你已经勇敢迈出了用外语表达想法的一步。语言习得就像酿茶，先让意思流动起来，再逐一打磨词句与声调。配置 Gemini Key 后，智者导师可结合你的完整语音波形与历史记录给出更深入的思维与语音复盘。",
+			SageLetter:         "你已经勇敢迈出了用外语表达想法的一步。本次在免费体验模式（L0）下仅记录文本对话，未做真实声学评测。开启「🛡 纯离线本地引擎」或配置 Gemini Key 后，智者导师将结合真实语音与历史档案给出深度复盘。",
 			Strengths:          []string{"敢于在真实语境中持续输出", "遇到卡壳词能用中文衔接保持对话不断裂"},
-			ThinkingPatterns:   []string{"建议尝试先抓住核心动词，再补充时间与地点"},
-			PronunciationRoots: []string{"放慢语速 10%，把每个实词的重音/长短音读饱满"},
-			NextPracticeGoal:   "下次对话时，刻意挑 1 句你用过的中式直译句，换用地道母语版本再说一遍。",
+			ThinkingPatterns:   []string{},
+			PronunciationRoots: []string{},
+			NextPracticeGoal:   "下次对话时，挑 1 句之前夹杂中文的句子，试着全程用目标语主动重述一遍。",
 		}
 		engine = "free-demo"
 	}
@@ -302,6 +306,21 @@ func (a *Analyzer) AnnotateMessage(ctx context.Context, req AnnotateRequest, cfg
 	}
 
 	provider := a.resolveProvider(cfg)
+	if provider == "local" {
+		prompt := fmt.Sprintf(`Annotate this %s sentence for a Chinese learner:
+%q
+Return STRICTLY valid JSON:
+{"lang":"%s","zh":"natural Chinese translation","reading":"if Japanese, full Hiragana reading else empty","romaji":"if Japanese, romaji else empty","rubySegments":[{"text":"surface token","rt":"Hiragana ONLY for kanji else empty"}]}
+If lang is "en", rubySegments must be [].`, lang, text, lang)
+		var out AnnotateResponse
+		if _, err := a.callLocalChatJSON(ctx, cfg.Local, "annotate", "Return strictly valid JSON.", prompt, 0.1, 600, &out); err != nil {
+			return AnnotateResponse{}, err
+		}
+		if out.Lang == "" {
+			out.Lang = lang
+		}
+		return out, nil
+	}
 	if provider == "gemini" {
 		prompt := fmt.Sprintf(`Annotate this %s sentence for a Chinese learner:
 %q
@@ -394,6 +413,18 @@ Return STRICTLY valid JSON:
 }`, lang, word, req.Context, word, lang, lang)
 
 	var out WordLookupResponse
+	if provider == "local" {
+		if _, err := a.callLocalChatJSON(ctx, cfg.Local, "lookup", "You are EchoTalk's Wise Language Mentor. Return strictly valid JSON.", prompt, 0.2, 600, &out); err != nil {
+			return WordLookupResponse{}, err
+		}
+		if out.Word == "" {
+			out.Word = word
+		}
+		if out.Lang == "" {
+			out.Lang = lang
+		}
+		return out, nil
+	}
 	if provider == "gemini" {
 		if _, err := a.callGeminiTextJSON(ctx, cfg, []string{"gemini-3.5-flash-lite", "gemini-3.8-flash", cfg.Gemini.CoachModel}, prompt, 0.2, &out); err == nil && out.Meaning != "" {
 			if out.Word == "" {

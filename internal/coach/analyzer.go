@@ -59,10 +59,46 @@ type VocabSuggestion struct {
 	Tip         string `json:"tip"`
 }
 
+type AcousticPoint struct {
+	T   float64  `json:"t"`             // seconds from speech start
+	St  *float64 `json:"st"`            // speaker-normalized semitones relative to median F0 (null = unvoiced gap!)
+	Rms float64  `json:"rms,omitempty"` // normalized energy 0..1
+}
+
+type AcousticQuality struct {
+	OK          bool    `json:"ok"`
+	SnrDB       float64 `json:"snrDb"`
+	Clipped     bool    `json:"clipped"`
+	DurationMs  int     `json:"durationMs"`
+	VoicedRatio float64 `json:"voicedRatio"`
+	Warning     string  `json:"warning,omitempty"`
+}
+
+type AcousticReport struct {
+	Available       bool            `json:"available"`
+	EvidenceLevel   string          `json:"evidenceLevel"` // L3 when Praat F0/duration measured
+	Verdict         string          `json:"verdict"`       // clear | review_suggested | insufficient_evidence
+	DurationMs      int             `json:"durationMs"`
+	RefDurationMs   int             `json:"refDurationMs,omitempty"`
+	DurationRatio   float64         `json:"durationRatio,omitempty"`
+	MedianF0Hz      float64         `json:"medianF0Hz,omitempty"`
+	PitchRangeSt    float64         `json:"pitchRangeSt,omitempty"`
+	RefPitchRangeSt float64         `json:"refPitchRangeSt,omitempty"`
+	Quality         AcousticQuality `json:"quality"`
+	UserCurve       []AcousticPoint `json:"userCurve"`
+	RefCurve        []AcousticPoint `json:"refCurve,omitempty"`
+	Observations    []string        `json:"observations"`
+}
+
 type TurnResponse struct {
 	UserHeard            string               `json:"userHeard"`
+	VerbatimTranscript   string               `json:"verbatimTranscript"` // Faithful original speech preserving Chinese bridge words
+	IntendedMeaning      string               `json:"intendedMeaning"`    // What user actually meant (in Chinese)
 	DetectedTargetLang   string               `json:"detectedTargetLang"` // en | ja
 	AudioAnalyzed        bool                 `json:"audioAnalyzed"`      // true when actual audio waveform was analyzed!
+	EvidenceLevel        string               `json:"evidenceLevel"`      // L0 (text) | L1 (ASR) | L2 (multimodal audio) | L3 (acoustic F0/duration) | L4 (confirmed longitudinal)
+	EvidenceLabel        string               `json:"evidenceLabel"`      // Honest Chinese label for UI
+	PronunciationStatus  string               `json:"pronunciationStatus"` // none | unverified_hypothesis | review_suggested | clear
 	NaturalRewrite       string               `json:"naturalRewrite"`
 	NaturalRewriteKana   string               `json:"naturalRewriteKana"`
 	NaturalRewriteRomaji string               `json:"naturalRewriteRomaji"`
@@ -71,16 +107,19 @@ type TurnResponse struct {
 	ElevatedRewriteKana  string               `json:"elevatedRewriteKana"` // Kana reading if Japanese
 	ElevatedRewriteZh    string               `json:"elevatedRewriteZh"`   // Chinese nuance translation
 	NuanceDiff           string               `json:"nuanceDiff"`          // Difference in tone/nuance between natural & elevated
-	MindsetShift         string               `json:"mindsetShift"`        // Chinese literal habit -> native thinking shift
+	MindsetShift         string               `json:"mindsetShift"`        // Phrasing/perspective shift into native intuition
 	TopPriorityFix       string               `json:"topPriorityFix"`      // The single highest-leverage improvement right now
 	SageInsight          string               `json:"sageInsight"`         // One warm, illuminating language/cultural principle
+	ReformulationPrompt  string               `json:"reformulationPrompt"` // Gentle prompt inviting learner to re-speak without Chinese
+	RecalledTargets      []string             `json:"recalledTargets,omitempty"`
 	CodeSwitchFixes      []CodeSwitchFix      `json:"codeSwitchFixes"`
-	PronunciationScore   int                  `json:"pronunciationScore"`
+	PronunciationScore   int                  `json:"pronunciationScore"` // 0 = NOT acoustically evaluated (never fake 80/82!)
 	AccuracyScore        int                  `json:"accuracyScore"`
 	FluencyScore         int                  `json:"fluencyScore"`
 	IntonationScore      int                  `json:"intonationScore"`
 	PronunciationSummary string               `json:"pronunciationSummary"`
 	PronunciationIssues  []PronunciationIssue `json:"pronunciationIssues"`
+	Acoustic             *AcousticReport      `json:"acoustic,omitempty"`
 	AIReply              string               `json:"aiReply"`
 	AIReplyReading       string               `json:"aiReplyReading"`
 	AIReplyRomaji        string               `json:"aiReplyRomaji"`
@@ -98,13 +137,16 @@ type ShadowRequest struct {
 }
 
 type ShadowResponse struct {
-	Score        int                  `json:"score"`
-	Passed       bool                 `json:"passed"`
-	AudioAnalyzed bool                `json:"audioAnalyzed"`
-	HeardAs      string               `json:"heardAs"`
-	Feedback     string               `json:"feedback"`
-	Issues       []PronunciationIssue `json:"issues"`
-	EngineUsed   string               `json:"engineUsed"`
+	Score         int                  `json:"score"` // 0 when no real acoustic analysis available
+	Passed        bool                 `json:"passed"`
+	AudioAnalyzed bool                 `json:"audioAnalyzed"`
+	EvidenceLevel string               `json:"evidenceLevel"`
+	EvidenceLabel string               `json:"evidenceLabel"`
+	HeardAs       string               `json:"heardAs"`
+	Feedback      string               `json:"feedback"`
+	Issues        []PronunciationIssue `json:"issues"`
+	Acoustic      *AcousticReport      `json:"acoustic,omitempty"`
+	EngineUsed    string               `json:"engineUsed"`
 }
 
 type Analyzer struct {
@@ -172,6 +214,10 @@ func extractJSONObject(raw string) []byte {
 }
 
 func (a *Analyzer) resolveProvider(cfg config.Settings) string {
+	// Strict Offline Policy: NEVER fall back to any cloud API!
+	if cfg.OfflineStrict || cfg.Engine == "local" {
+		return "local"
+	}
 	switch cfg.Engine {
 	case "gemini":
 		if strings.TrimSpace(cfg.Gemini.APIKey) != "" {
@@ -223,7 +269,8 @@ func buildCoachPrompt(req TurnRequest, hasAudio bool) string {
 Listen carefully to their real pronunciation waveform (vowel quality, consonants like /θ/ /r/ /l/ /v/, English word stress & linking; Japanese long vowels 長音, geminate 促音 っ, voiced/unvoiced 清浊音, and pitch accent).
 Do NOT ignore pronunciation flaws just because you can guess the intended word! Give honest, encouraging, actionable phonetic tips in Chinese.`
 	if !hasAudio {
-		audioInstr = `You are receiving text/STT transcript (no raw audio waveform). Do NOT fabricate audio errors; instead point out 1-2 words in the target sentence that Chinese learners commonly mispronounce (with IPA or Japanese Kana/pitch accent tips), and set pronunciationScore around 80 if text is clear.`
+		audioInstr = `You are receiving text/STT transcript ONLY (L0/L1 — NO raw audio waveform).
+STRICT HONESTY RULE: Do NOT fabricate acoustic pronunciation scores or claim you heard specific mispronunciations! Set pronunciationScore, accuracyScore, fluencyScore, intonationScore to 0 and pronunciationIssues to [] (empty array). Focus 100% on natural/elevated phrasing, nuance, mindset shift, and code-switch upgrades.`
 	}
 
 	replyInstr := fmt.Sprintf(`Also generate a calm, warm, thoughtful spoken reply in the target language (%s) as a wise bilingual scholar continuing the scenario "%s" (%s), 2-3 graceful sentences matching level "%s", ending with one illuminating open-ended question (avoid hollow generic praise).`, langDesc, sc.Title, sc.RolePrompt, req.Level)
@@ -250,7 +297,9 @@ Optional transcript hint from client: %q
 
 Return STRICTLY valid JSON (no markdown outside JSON) with these exact keys:
 {
-  "userHeard": "exact transcription of what user said, preserving any mixed Chinese",
+  "userHeard": "verbatim transcription of what user actually said, preserving any mixed Chinese",
+  "verbatimTranscript": "exact same verbatim transcript preserving mixed Chinese",
+  "intendedMeaning": "concise Chinese rendering of what the user meant to express",
   "detectedTargetLang": "en or ja",
   "naturalRewrite": "everyday idiomatic target-language version of the user's utterance (seamlessly replacing any mixed Chinese)",
   "naturalRewriteKana": "if Japanese, full Hiragana/Katakana reading of naturalRewrite; else empty string",
@@ -259,20 +308,21 @@ Return STRICTLY valid JSON (no markdown outside JSON) with these exact keys:
   "elevatedRewrite": "a more graceful, eloquent, or vivid native-level version of the same thought",
   "elevatedRewriteKana": "if Japanese, full Kana reading of elevatedRewrite; else empty string",
   "elevatedRewriteZh": "Chinese rendering capturing the subtle elevated tone",
-  "nuanceDiff": "1-2 concise Chinese sentences contrasting the subtle feel/occasion of naturalRewrite vs elevatedRewrite",
-  "mindsetShift": "1-2 insightful Chinese sentences dissecting the Chinese-thinking habit vs native word-order/verb/perspective logic behind this sentence",
-  "topPriorityFix": "the SINGLE highest-leverage pronunciation or phrasing fix right now (<= 45 Chinese chars)",
-  "sageInsight": "1 warm, illuminating Chinese takeaway — a reusable linguistic principle, etymology, rhythm rule, or English/Japanese cultural nuance",
+  "nuanceDiff": "1-2 concise Chinese sentences contrasting the subtle feel/occasion of naturalRewrite vs elevatedRewrite (avoid blaming everything on 'Chinese thinking' — consider politeness, context, style)",
+  "mindsetShift": "1-2 insightful Chinese sentences explaining why native speakers prefer this structure/wording in this context",
+  "topPriorityFix": "the SINGLE highest-leverage improvement right now (<= 45 Chinese chars)",
+  "sageInsight": "1 warm, illuminating Chinese takeaway — a reusable linguistic principle, rhythm rule, or English/Japanese cultural nuance",
+  "reformulationPrompt": "if user mixed in Chinese or had an awkward phrasing, 1 short warm Chinese invitation asking them to re-speak naturalRewrite without Chinese; else empty string",
   "codeSwitchFixes": [
     {"chinese": "the Chinese phrase user mixed in", "target": "idiomatic English or Japanese replacement", "reading": "IPA or Japanese Kana", "explanation": "short Chinese tip <= 25 chars"}
   ],
-  "pronunciationScore": 85,
-  "accuracyScore": 84,
-  "fluencyScore": 86,
-  "intonationScore": 83,
-  "pronunciationSummary": "1-2 warm, concrete Chinese sentences summarizing vocal strengths and the key acoustic adjustment",
+  "pronunciationScore": 0,
+  "accuracyScore": 0,
+  "fluencyScore": 0,
+  "intonationScore": 0,
+  "pronunciationSummary": "if audio was provided, 1-2 warm concrete Chinese sentences summarizing audible strengths & key adjustment; if text-only, say 仅收到文字，本次专注表达与思维精修",
   "pronunciationIssues": [
-    {"word": "specific word", "heardAs": "what it sounded like or common pitfall", "standard": "IPA e.g. /θruː/ or Kana+pitch e.g. きって [0]", "issueType": "重音/元音/连读/长短音/促音/音调", "tip": "actionable Chinese mouth/tongue/rhythm tip <= 40 chars"}
+    {"word": "specific word the user ACTUALLY spoke in target language (NEVER a Chinese bridge word!)", "heardAs": "what it sounded like", "standard": "IPA e.g. /θruː/ or Kana+pitch e.g. きって [0]", "issueType": "重音/元音/连读/长短音/促音/音调", "tip": "actionable Chinese mouth/tongue/rhythm tip <= 40 chars"}
   ],
   "aiReply": "calm, thoughtful conversational reply in target language (or empty if coachOnly)",
   "aiReplyReading": "if Japanese reply, Hiragana reading; else empty",
@@ -292,6 +342,8 @@ func (a *Analyzer) AnalyzeTurn(ctx context.Context, req TurnRequest, cfg config.
 	hasAudio := strings.TrimSpace(req.AudioBase64) != ""
 
 	switch provider {
+	case "local":
+		return a.analyzeWithLocal(ctx, req, cfg, hasAudio)
 	case "gemini":
 		return a.analyzeWithGemini(ctx, req, cfg, hasAudio)
 	case "openai":
@@ -300,6 +352,45 @@ func (a *Analyzer) AnalyzeTurn(ctx context.Context, req TurnRequest, cfg config.
 		return a.analyzeWithDeepSeek(ctx, req, cfg)
 	default:
 		return a.analyzeFreeDemo(ctx, req)
+	}
+}
+
+func finalizeEvidenceFields(out *TurnResponse, hasAudio bool) {
+	if out.VerbatimTranscript == "" {
+		out.VerbatimTranscript = out.UserHeard
+	}
+	if out.UserHeard == "" {
+		out.UserHeard = out.VerbatimTranscript
+	}
+	if out.IntendedMeaning == "" {
+		out.IntendedMeaning = out.NaturalRewriteZh
+	}
+	if !hasAudio {
+		// Strict L0/L1 honesty: never emit fake acoustic scores when no audio waveform was analyzed!
+		out.AudioAnalyzed = false
+		out.PronunciationScore = 0
+		out.AccuracyScore = 0
+		out.FluencyScore = 0
+		out.IntonationScore = 0
+		out.PronunciationIssues = []PronunciationIssue{}
+		out.EvidenceLevel = "L0"
+		out.EvidenceLabel = "L0 文本表达分析（未做听音评测）"
+		out.PronunciationStatus = "none"
+		return
+	}
+	out.AudioAnalyzed = true
+	if out.Acoustic != nil && out.Acoustic.Available {
+		out.EvidenceLevel = "L3"
+		out.EvidenceLabel = "L3 声学测量 + 智者听音剖析"
+		out.PronunciationStatus = out.Acoustic.Verdict
+	} else {
+		out.EvidenceLevel = "L2"
+		out.EvidenceLabel = "L2 真实录音多模态听感诊断"
+		if len(out.PronunciationIssues) > 0 {
+			out.PronunciationStatus = "review_suggested"
+		} else {
+			out.PronunciationStatus = "clear"
+		}
 	}
 }
 
@@ -373,6 +464,7 @@ func (a *Analyzer) analyzeWithGemini(ctx context.Context, req TurnRequest, cfg c
 	if out.DetectedTargetLang == "" {
 		out.DetectedTargetLang = defaultLang(req.TargetLang)
 	}
+	finalizeEvidenceFields(&out, hasAudio)
 	return out, nil
 }
 
@@ -424,6 +516,7 @@ func (a *Analyzer) analyzeWithOpenAI(ctx context.Context, req TurnRequest, cfg c
 				if out.DetectedTargetLang == "" {
 					out.DetectedTargetLang = defaultLang(req.TargetLang)
 				}
+				finalizeEvidenceFields(&out, true)
 				return out, nil
 			}
 		}
@@ -495,6 +588,7 @@ func (a *Analyzer) callTextCoachOpenAICompat(ctx context.Context, base, apiKey, 
 	if out.DetectedTargetLang == "" {
 		out.DetectedTargetLang = defaultLang(req.TargetLang)
 	}
+	finalizeEvidenceFields(&out, false)
 	return out, nil
 }
 
@@ -557,19 +651,24 @@ func (a *Analyzer) analyzeFreeDemo(ctx context.Context, req TurnRequest) (TurnRe
 
 	return TurnResponse{
 		UserHeard:            text,
+		VerbatimTranscript:   text,
+		IntendedMeaning:      zhMeaning,
 		DetectedTargetLang:   targetLang,
 		AudioAnalyzed:        false,
+		EvidenceLevel:        "L0",
+		EvidenceLabel:        "L0 免费文本体验（未做听音评测）",
+		PronunciationStatus:  "none",
 		NaturalRewrite:       rewrite,
 		NaturalRewriteRomaji: romaji,
 		NaturalRewriteZh:     zhMeaning,
-		MindsetShift:         "免费体验模式已为你转换整句目标语表达；配置 Gemini Key 后，智者导师将逐句拆解中式语序惯性并给出优雅进阶版与语气微差。",
+		MindsetShift:         "免费体验模式已为你转换整句目标语表达；开启本地离线 MLX 引擎或配置 Gemini Key 后，智者导师将结合真实声学特征逐句剖析。",
 		SageInsight:          "语言不是逐词翻译，而是用另一种节拍重新描述同一个画面。",
 		CodeSwitchFixes:      fixes,
-		PronunciationScore:   82,
-		AccuracyScore:        82,
-		FluencyScore:         82,
-		IntonationScore:      80,
-		PronunciationSummary: "免费体验模式已帮你把中英/中日混说整理为完整目标语表达，点下方「🔊 标准示范」和「0.75x 慢读」可立即跟读！在设置填入 Gemini API Key 即可解锁真正的 AI 波形听音逐词纠音。",
+		PronunciationScore:   0,
+		AccuracyScore:        0,
+		FluencyScore:         0,
+		IntonationScore:      0,
+		PronunciationSummary: "当前为免费文本/转写体验模式（L0），不伪造发音分数。切换到「🛡 纯离线本地引擎」或配置 Gemini Key 可启用真实声学测量与听音剖析。",
 		PronunciationIssues:  []PronunciationIssue{},
 		AIReply:              reply,
 		AIReplyRomaji:        replyRomaji,
@@ -594,6 +693,10 @@ func (a *Analyzer) EvaluateShadowing(ctx context.Context, req ShadowRequest, cfg
 	}
 	provider := a.resolveProvider(cfg)
 	hasAudio := strings.TrimSpace(req.AudioBase64) != ""
+
+	if provider == "local" {
+		return a.evaluateShadowingLocal(ctx, req, cfg, hasAudio)
+	}
 
 	if provider == "gemini" && hasAudio {
 		model := cfg.Gemini.CoachModel
@@ -669,23 +772,25 @@ Return STRICTLY valid JSON:
 			return ShadowResponse{}, err
 		}
 		out.AudioAnalyzed = true
+		out.EvidenceLevel = "L2"
+		out.EvidenceLabel = "L2 真实录音多模态听音评分"
 		out.Passed = out.Score >= 80
 		out.EngineUsed = "gemini:" + model
 		return out, nil
 	}
 
-	// Text/transcript fallback scoring when no multimodal audio key is configured
+	// Honest L1 fallback: NEVER fabricate a fake 75 or 95 pronunciation score from text match alone!
 	heard := strings.TrimSpace(req.Transcript)
-	score := simpleSimilarityScore(req.TargetSentence, heard)
-	msg := "已根据语音转写对比完成基础跟读检测。建议在「设置」填入 Gemini API Key，解锁真正的波形级听音逐词纠音！"
+	msg := "当前未接入听音/声学模型（L1 仅记录转写），暂不给出虚拟发音打分。你可以点击「▶ 听自己的跟读」对比标准示范，或开启「🛡 纯离线本地声学引擎」/ 配置 Gemini Key 获得真实听音分析。"
 	if heard == "" {
-		score = 75
-		msg = "已录下你的原声！可点击回放对比标准示范音；配置 Gemini API Key 后可让 AI 直接听音逐词打分。"
+		msg = "已录下你的原声！可点击回放与标准示范音对照；开启本地声学引擎或配置 Gemini Key 后可进行真实 F0 曲线与听音评测。"
 	}
 	return ShadowResponse{
-		Score:         score,
-		Passed:        score >= 80,
+		Score:         0,
+		Passed:        false,
 		AudioAnalyzed: false,
+		EvidenceLevel: "L1",
+		EvidenceLabel: "L1 仅录下原声（未做声学评测）",
 		HeardAs:       heard,
 		Feedback:      msg,
 		Issues:        []PronunciationIssue{},

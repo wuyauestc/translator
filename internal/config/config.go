@@ -28,23 +28,34 @@ type DeepSeekConfig struct {
 	Model   string `json:"model"`
 }
 
+type LocalConfig struct {
+	BaseURL      string `json:"baseUrl"`
+	LLMModel     string `json:"llmModel"`     // e.g. mlx-community/Qwen3-4B-4bit or mlx-community/Qwen3-8B-4bit
+	WhisperModel string `json:"whisperModel"` // e.g. mlx-community/whisper-large-v3-turbo
+	TTSVoiceEn   string `json:"ttsVoiceEn"`   // e.g. af_heart / bm_george
+	TTSVoiceJa   string `json:"ttsVoiceJa"`   // e.g. jf_alpha / macos:Kyoko
+	AutoStart    bool   `json:"autoStart"`
+}
+
 type Settings struct {
-	Engine        string         `json:"engine"`        // auto | gemini | openai | deepseek | free
-	Mode          string         `json:"mode"`          // live | turn
+	Engine             string         `json:"engine"`             // auto | gemini | openai | deepseek | local | free
+	OfflineStrict      bool           `json:"offlineStrict"`      // hard-blocks ALL external network requests & cloud fallbacks!
+	Mode               string         `json:"mode"`               // live | turn
 	TargetLang         string         `json:"targetLang"`         // en | ja | mixed
 	Level              string         `json:"level"`              // beginner | intermediate | advanced
 	FeedbackStyle      string         `json:"feedbackStyle"`      // sage | sidecar | strict
-	EnableMentorMemory bool           `json:"enableMentorMemory"` // inject recent reflection insights into next session
+	EnableMentorMemory bool           `json:"enableMentorMemory"` // inject recent structured profile + reflection insights into next session
 	ScenarioID         string         `json:"scenarioId"`
-	AutoPlayReply bool           `json:"autoPlayReply"`
-	ShowTranslation bool         `json:"showTranslation"`
-	ShowReading   bool           `json:"showReading"`
-	EnglishAccent string         `json:"englishAccent"` // us | uk
-	SpeechRate    float64        `json:"speechRate"`
-	ProxyURL      string         `json:"proxyUrl"`
-	Gemini        GeminiConfig   `json:"gemini"`
-	OpenAI        OpenAIConfig   `json:"openai"`
-	DeepSeek      DeepSeekConfig `json:"deepseek"`
+	AutoPlayReply      bool           `json:"autoPlayReply"`
+	ShowTranslation    bool           `json:"showTranslation"`
+	ShowReading        bool           `json:"showReading"`
+	EnglishAccent      string         `json:"englishAccent"` // us | uk
+	SpeechRate         float64        `json:"speechRate"`
+	ProxyURL           string         `json:"proxyUrl"`
+	Gemini             GeminiConfig   `json:"gemini"`
+	OpenAI             OpenAIConfig   `json:"openai"`
+	DeepSeek           DeepSeekConfig `json:"deepseek"`
+	Local              LocalConfig    `json:"local"`
 }
 
 func DefaultSettings() Settings {
@@ -76,6 +87,14 @@ func DefaultSettings() Settings {
 		DeepSeek: DeepSeekConfig{
 			BaseURL: "https://api.deepseek.com/v1",
 			Model:   "deepseek-chat",
+		},
+		Local: LocalConfig{
+			BaseURL:      "http://127.0.0.1:3891",
+			LLMModel:     "mlx-community/Qwen3-4B-4bit",
+			WhisperModel: "mlx-community/whisper-large-v3-turbo",
+			TTSVoiceEn:   "af_heart",
+			TTSVoiceJa:   "jf_alpha",
+			AutoStart:    true,
 		},
 	}
 }
@@ -162,6 +181,21 @@ func fillDefaults(cfg *Settings) {
 	}
 	if cfg.DeepSeek.Model == "" {
 		cfg.DeepSeek.Model = d.DeepSeek.Model
+	}
+	if cfg.Local.BaseURL == "" {
+		cfg.Local.BaseURL = d.Local.BaseURL
+	}
+	if cfg.Local.LLMModel == "" {
+		cfg.Local.LLMModel = d.Local.LLMModel
+	}
+	if cfg.Local.WhisperModel == "" {
+		cfg.Local.WhisperModel = d.Local.WhisperModel
+	}
+	if cfg.Local.TTSVoiceEn == "" {
+		cfg.Local.TTSVoiceEn = d.Local.TTSVoiceEn
+	}
+	if cfg.Local.TTSVoiceJa == "" {
+		cfg.Local.TTSVoiceJa = d.Local.TTSVoiceJa
 	}
 }
 

@@ -20,6 +20,7 @@
 
       <nav class="nav-group" id="main-nav">
         <button class="nav-item active" data-view="chat">🦉 智者对谈与剖析</button>
+        <button class="nav-item" data-view="drills">🎯 声学微练道场</button>
         <button class="nav-item" data-view="archive">📜 修行档案 <span class="count-pill" id="archive-badge">0</span></button>
         <button class="nav-item" data-view="vocab">★ 双语生词本 <span class="count-pill" id="vocab-badge">0</span></button>
         <button class="nav-item" data-view="settings">⚙ 引擎与语音设置</button>
@@ -62,6 +63,7 @@
                 <button class="mode-btn" data-mode="live" title="Gemini Live / OpenAI Realtime 低延迟全双工实时语音通话，随时插话打断">⚡ 实时语音通话 (Live)</button>
               </div>
               <div class="top-controls">
+                <button class="btn offline-pill" id="btn-toggle-offline" title="一键在「🛡 严格纯离线本地 M5 引擎」与「☁️ 云端模式」之间切换">☁️ 云端模式</button>
                 <select id="feedback-style" class="select compact-select" title="导师风格">
                   <option value="sage">🦉 智者导师（深度剖析）</option>
                   <option value="sidecar">💬 轻松语伴 + 侧栏纠音</option>
@@ -147,13 +149,37 @@
         </div>
       </section>
 
-      <!-- VIEW 1.5: SAGE REFLECTION ARCHIVE & MENTOR MEMORY -->
+      <!-- VIEW 1.2: ACOUSTIC & MINIMAL PAIRS DRILL STUDIO -->
+      <section class="view" id="view-drills">
+        <div class="subpage">
+          <header class="subpage-head">
+            <div>
+              <h2>🎯 声学微练道场（先听后说 · F0 音高曲线实测）</h2>
+              <p class="muted">英语最小对立对 / 词重音 · 日语长短音 / 促音 / 「词+助词」东京式音调核（100% 本地 Praat 声学对比）</p>
+            </div>
+            <div class="lang-switch" id="drill-lang-filter" style="width:220px;">
+              <button class="seg-btn active" data-lang="all">全部</button>
+              <button class="seg-btn" data-lang="en">🇬🇧 英语</button>
+              <button class="seg-btn" data-lang="ja">🇯🇵 日语</button>
+            </div>
+          </header>
+
+          <div class="drill-layout">
+            <div class="drill-list" id="drill-list"></div>
+            <div class="drill-stage" id="drill-stage">
+              <div class="card" style="text-align:center;padding:30px;">请选择左侧任意一项微练开始（先盲听辨音，再开口录测 F0 曲线）。</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 1.5: SAGE REFLECTION ARCHIVE & STRUCTURED MENTOR MEMORY -->
       <section class="view" id="view-archive">
         <div class="subpage">
           <header class="subpage-head">
             <div>
-              <h2>📜 智者修行档案</h2>
-              <p class="muted">沉淀每次对话的思维拆解、发音根源与微练习目标，让导师越聊越懂你</p>
+              <h2>📜 修行档案与结构化学习画像</h2>
+              <p class="muted">英日分轨记录「延迟复现词库」与「L2+/L3 经证实发音技能」，拒绝无依据假分污染长期记忆</p>
             </div>
             <label class="mini-check" style="background:var(--surface);padding:7px 12px;border-radius:10px;border:1px solid var(--border);">
               <input type="checkbox" id="chk-mentor-memory" checked> 🧠 启用导师长期记忆（带入下次对话）
@@ -162,10 +188,21 @@
 
           <div class="card sage-memory-card" id="mentor-memory-box">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-              <h4>🧠 智者当前记住的你的习惯与聚焦</h4>
+              <h4>🧠 智者当前记住的你的习惯与聚焦（4K 精简记忆）</h4>
               <span class="badge-tag audio" id="memory-status-tag">长期记忆已开启</span>
             </div>
-            <div id="mentor-memory-content" class="muted">完成一次对话并点击顶部「🦉 智者复盘」后，导师会自动记住你的核心薄弱点并在下次对谈中因材施教。</div>
+            <div id="mentor-memory-content" class="muted">完成对话、主动重述或声学微练后，经证实的习惯与延迟复现词会自动在此沉淀。</div>
+          </div>
+
+          <div class="ref-grid" id="structured-profile-grid">
+            <div class="card">
+              <h4>🔁 延迟复现队列（Spaced Retrieval · 卡壳中文 → 自主输出）</h4>
+              <div id="profile-cs-list" class="muted">暂无追踪词条</div>
+            </div>
+            <div class="card">
+              <h4>🎯 经证实发音技能档案（仅录入 L2+ / L3 真实声学证据）</h4>
+              <div id="profile-pr-list" class="muted">暂无已证实发音记录</div>
+            </div>
           </div>
 
           <div id="archive-list" class="archive-list"></div>
@@ -221,11 +258,52 @@
                 <label>首选对话与纠音引擎</label>
                 <select id="set-engine" class="select">
                   <option value="auto">智能自动（优先 Gemini 原生音频 → OpenAI → DeepSeek → 免费体验）</option>
+                  <option value="local">🛡 纯离线本地 MLX 引擎（Apple M5 · 0 Token · 断网可用）</option>
                   <option value="gemini">Google Gemini（最强原生听音纠音 + Live 实时语音）</option>
                   <option value="openai">OpenAI（Realtime 实时语音 + GPT-4o Audio + 超拟真 TTS）</option>
                   <option value="deepseek">DeepSeek（高性价比文本/转写混说对话与语法升级）</option>
                   <option value="free">免费免 Key 体验模式（国内直连，无需 API Key）</option>
                 </select>
+              </div>
+              <div class="span-2">
+                <label class="mini-check" style="padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);">
+                  <input type="checkbox" id="set-offline-strict">
+                  <strong>🛡 严格纯离线策略（OfflineStrict）</strong>：开启后彻底禁止所有外部云端请求、在线翻译、在线 TTS 与浏览器云端识别，100% 仅走本机 127.0.0.1 推理服务
+                </label>
+              </div>
+            </div>
+
+            <div class="provider-block">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <h4>🛡 本地离线 MLX + Praat 声学引擎（Apple Silicon M5 · 0 Token 费）</h4>
+                <button type="button" class="btn" id="btn-check-local" style="padding:5px 10px;font-size:12px;">🔄 检测本地引擎状态</button>
+              </div>
+              <div class="muted" id="local-engine-status">正在检测本机 127.0.0.1:3891 本地引擎…</div>
+              <div class="form-grid">
+                <div>
+                  <label>本地智者模型（MLX 4-bit · 16GB 推荐 4B 或 8B）</label>
+                  <select id="set-local-llm" class="select">
+                    <option value="mlx-community/Qwen3-4B-4bit">Qwen3-4B-4bit（极速流畅 · ~2.5GB，推荐日常实时通话）</option>
+                    <option value="mlx-community/Qwen3-8B-4bit">Qwen3-8B-4bit（文风更深沉 · ~5.0GB，推荐深度剖析）</option>
+                  </select>
+                </div>
+                <div>
+                  <label>本地语音识别（MLX Whisper）</label>
+                  <input type="text" id="set-local-whisper" class="input" value="mlx-community/whisper-large-v3-turbo">
+                </div>
+                <div>
+                  <label>本地引擎地址</label>
+                  <input type="text" id="set-local-url" class="input" value="http://127.0.0.1:3891">
+                </div>
+                <div>
+                  <label>本地英语播音声线（Kokoro-82M）</label>
+                  <select id="set-local-voice-en" class="select">
+                    <option value="af_heart">af_heart（温暖自然美式女声）</option>
+                    <option value="am_michael">am_michael（沉稳智者美式男声）</option>
+                    <option value="bf_emma">bf_emma（优雅英式女声）</option>
+                    <option value="bm_george">bm_george（儒雅英式男声）</option>
+                  </select>
+                </div>
               </div>
             </div>
 

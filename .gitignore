@@ -4,6 +4,13 @@ dist/
 *.out
 *.test
 
+# Local Python MLX engine runtime & downloaded weights (never commit to Git)
+local-engine/.venv/
+local-engine/models/
+local-engine/__pycache__/
+**/__pycache__/
+*.pyc
+
 # OS & editor files
 .DS_Store
 Thumbs.db

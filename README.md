@@ -25,13 +25,27 @@
   - 支持英/日双语生词本、跟读复习、CSV / Markdown / JSON 导出。
   - macOS 自动读取 `scutil --proxy`，Windows 自动读取注册表系统代理。
 
+- **🛡 纯离线 Apple Silicon (M5) 引擎 + 严格离线策略（OfflineStrict）**
+  - 一键切换 **「🛡 纯离线本地」** 与 **「☁️ 云端 Gemini」**，生词本、修行档案与导师长期记忆完全互通。
+  - 开启 `OfflineStrict` 后从 Go 网关与前端双层锁死，零外网请求、零云端回退；本地通过 `mlx-whisper` + `Qwen3-4B/8B-4bit`（4K 上下文预算 + 动态分句 + 随时打断）+ `Kokoro-82M` 实现 0 Token 准实时语音对谈。
+- **📈 诚实证据等级（L0–L4）+ 双轨无损测量 + Praat $F_0$ 半音曲线**
+  - 严格区分 L0（文本）/ L1（转写）/ L2（多模态听感）/ L3（Praat 声学实测）/ L4（跨会话证实），**无真实音频绝不伪造分数**。
+  - AudioWorklet 抗混叠低通重采样 + **通话轨 / 原始测量轨分离**，避免增益限幅破坏摩擦音与音长。
+  - 内置 **「🎯 声学微练道场」**：英语最小对立对 5 步「先盲听后开口」+ 日语长短音 / 促音 / 「词+助词」东京式音调核，实时绘制用户原声 vs 母语示范的双轨相对半音 $F_0$ 曲线与时长比。
+- **🔁 主动重述（Reformulation）+ 延迟复现（Spaced Retrieval）+ 结构化学习档案**
+  - 对话中用中文搭桥卡壳后，支持一键「脱掉中文主动重述」，并写入英日分轨结构化档案；后续对话中自然创设语境并在你自主说出后自动晋升掌握状态。
+
 ## 快速启动
 
-### macOS
+### macOS（含本地 MLX 离线引擎自动拉起）
 ```bash
 ./scripts/run-mac.sh
 ```
-启动后浏览器自动打开 `http://127.0.0.1:3890/`，在左侧 **「⚙ 引擎与语音设置」** 填入 Gemini API Key（或 OpenAI / DeepSeek Key；免 Key 也可先体验回合模式）即可使用。
+如需首次安装本地纯离线 M5 MLX + Praat 引擎依赖：
+```bash
+./scripts/start-local-engine.sh
+```
+启动后浏览器自动打开 `http://127.0.0.1:3890/`，可点击顶部 **「☁️ 云端模式 / 🛡 纯离线本地」** 一键切换。
 
 > 省 Token 推荐组合：Live 选 `gemini-3.8-live`（或 `gemini-3.1-flash-live-preview`），纠音分析选 `gemini-3.8-flash`（或 `gemini-3.5-flash-lite`），并开启「按住空格说话」。
 

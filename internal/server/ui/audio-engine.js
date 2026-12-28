@@ -181,8 +181,13 @@ window.EchoAudio = (function () {
             if (!this.active) return;
             const int16 = new Int16Array(ev.data.pcm);
             this.chunks.push(int16);
-            if (onRMS) onRMS(ev.data.rms || 0);
-            if (onPCM) onPCM(int16, arrayBufferToBase64(int16.buffer), ev.data.rms || 0);
+            const meta = {
+              rms: ev.data.rms || 0,
+              peak: ev.data.peak || 0,
+              clipped: ev.data.clipped || 0
+            };
+            if (onRMS) onRMS(meta.rms, meta);
+            if (onPCM) onPCM(int16, arrayBufferToBase64(int16.buffer), meta.rms, meta);
           };
           this.source.connect(this.node);
           this.node.connect(this.silentGain);
@@ -200,19 +205,32 @@ window.EchoAudio = (function () {
         if (!this.active) return;
         const ch = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
-        for (let i = 0; i < ch.length; i++) sumSq += ch[i] * ch[i];
+        let peak = 0;
+        let clipped = 0;
+        for (let i = 0; i < ch.length; i++) {
+          const x = ch[i];
+          const ax = x < 0 ? -x : x;
+          if (ax > peak) peak = ax;
+          if (ax >= 0.995) clipped++;
+          sumSq += x * x;
+        }
         const rms = Math.sqrt(sumSq / ch.length);
         const out = [];
         while (phase < ch.length) {
-          const s = Math.max(-1, Math.min(1, ch[Math.floor(phase)]));
+          const idx = Math.floor(phase);
+          const frac = phase - idx;
+          const s0 = ch[idx];
+          const s1 = ch[Math.min(ch.length - 1, idx + 1)];
+          const s = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
           out.push(s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff));
           phase += ratio;
         }
         phase -= ch.length;
         const int16 = new Int16Array(out);
         this.chunks.push(int16);
-        if (onRMS) onRMS(rms);
-        if (onPCM) onPCM(int16, arrayBufferToBase64(int16.buffer), rms);
+        const meta = { rms, peak, clipped };
+        if (onRMS) onRMS(rms, meta);
+        if (onPCM) onPCM(int16, arrayBufferToBase64(int16.buffer), rms, meta);
       };
       this.source.connect(this.node);
       this.node.connect(this.silentGain);
@@ -335,6 +353,25 @@ window.EchoAudio = (function () {
     return out;
   }
 
+  // Normalize a raw unclipped measurement WAV softly to -3dBFS ONLY if quiet, NEVER hard-clipping fricatives!
+  function prepareMeasurementWAV(rawChunks, sampleRate = 16000) {
+    let peak = 1;
+    for (const c of rawChunks) {
+      for (let i = 0; i < c.length; i++) {
+        const a = Math.abs(c[i]);
+        if (a > peak) peak = a;
+      }
+    }
+    const peakNorm = peak / 32768;
+    // Gentle peak-safe normalization (cap gain at 2.4x and peak at 0.85 so zero samples clip)
+    const gain = peakNorm > 0.005 && peakNorm < 0.35 ? Math.min(2.4, 0.72 / peakNorm) : 1.0;
+    const finalChunks = gain > 1.05 ? rawChunks.map((c) => boostPCM(c, gain)) : rawChunks;
+    const wav = encodeWAV(finalChunks, sampleRate);
+    wav.rawPeak = Number(peakNorm.toFixed(4));
+    wav.appliedGain = Number(gain.toFixed(2));
+    return wav;
+  }
+
   function makeQuietTailBase64(sampleCount) {
     const out = new Int16Array(sampleCount);
     // Tiny -65dB natural comfort dither so server VAD recognizes clean room silence
@@ -347,6 +384,7 @@ window.EchoAudio = (function () {
   return {
     arrayBufferToBase64,
     boostPCM,
+    prepareMeasurementWAV,
     makeQuietTailBase64,
     encodeWAV,
     PCMPlayer,

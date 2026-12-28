@@ -14,6 +14,7 @@ import (
 	"echotalk/internal/config"
 	"echotalk/internal/live"
 	"echotalk/internal/platform"
+	"echotalk/internal/profile"
 	"echotalk/internal/reflection"
 	"echotalk/internal/server"
 	"echotalk/internal/vocab"
@@ -40,6 +41,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化修行档案失败: %v", err)
 	}
+	profileStore, err := profile.NewStore(dataDir)
+	if err != nil {
+		log.Fatalf("初始化结构化学习档案失败: %v", err)
+	}
 
 	httpClient := &http.Client{
 		Timeout: 65 * time.Second,
@@ -54,8 +59,13 @@ func main() {
 
 	analyzer := coach.NewAnalyzer(httpClient)
 	tts := coach.NewTTSService(httpClient)
-	liveRelay := live.NewRelay(cfgStore, func() string { return reflectionStore.BuildMemoryPrompt(2) })
-	srv := server.New(cfgStore, vocabStore, reflectionStore, analyzer, tts, liveRelay)
+	liveRelay := live.NewRelay(cfgStore, func() string {
+		if m := profileStore.BuildCompactMemoryPrompt(cfgStore.Get().TargetLang); m != "" {
+			return m
+		}
+		return reflectionStore.BuildMemoryPrompt(1)
+	})
+	srv := server.New(cfgStore, vocabStore, reflectionStore, profileStore, analyzer, tts, liveRelay)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", *port)
 	ln, err := net.Listen("tcp", addr)
