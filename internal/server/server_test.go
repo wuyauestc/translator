@@ -1,0 +1,75 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"echotalk/internal/coach"
+	"echotalk/internal/config"
+	"echotalk/internal/live"
+	"echotalk/internal/reflection"
+	"echotalk/internal/vocab"
+)
+
+func TestEchoTalkServerRoutes(t *testing.T) {
+	dir := t.TempDir()
+	cfgStore, _ := config.NewStore(dir)
+	vocabStore, _ := vocab.NewStore(dir)
+	refStore, _ := reflection.NewStore(dir)
+	srv := New(cfgStore, vocabStore, refStore, coach.NewAnalyzer(nil), coach.NewTTSService(nil), live.NewRelay(cfgStore, func() string { return refStore.BuildMemoryPrompt(2) }))
+	h := srv.Handler()
+
+	// Embedded UI serves cleanly
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "EchoTalk") {
+		t.Fatalf("expected index.html, got %d", rec.Code)
+	}
+
+	// Scenarios endpoint
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/scenarios", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "japan_travel") {
+		t.Fatalf("expected scenarios, got %d", rec.Code)
+	}
+
+	// Vocab save + list + CSV export
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/vocab", bytes.NewBufferString(`{"word":"切手","lang":"ja","reading":"きって","phonetic":"kitte","translation":"邮票","pronunciationTip":"注意促音 っ 停顿一拍"}`)))
+	if rec.Code != 200 {
+		t.Fatalf("vocab save failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/vocab", nil))
+	var listResp struct {
+		OK    bool          `json:"ok"`
+		Words []vocab.Entry `json:"words"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil || len(listResp.Words) != 1 {
+		t.Fatalf("vocab list mismatch: %v %s", err, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/vocab/export?format=csv", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "切手") {
+		t.Fatalf("csv export failed: %d", rec.Code)
+	}
+
+	// Sage Reflection generate + archive list + mentor memory check (free demo mode)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/coach/reflect", bytes.NewBufferString(`{"targetLang":"en","level":"intermediate","scenarioId":"sage_salon","turns":[{"role":"user","text":"Yesterday I went to 那个图书馆 and read a book.","score":86}]}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "sageLetter") {
+		t.Fatalf("reflect failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/reflections", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "memorySummary") || !strings.Contains(rec.Body.String(), "下次对话时") {
+		t.Fatalf("reflections list/memory failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

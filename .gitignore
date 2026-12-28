@@ -1,0 +1,21 @@
+# Build outputs
+dist/
+*.exe
+*.out
+*.test
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local runtime / user data (never commit keys or personal archives)
+*.log
+*.tmp
+.env
+.env.*
+config.json
+vocab.json
+reflections.json

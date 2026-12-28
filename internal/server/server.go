@@ -1,0 +1,557 @@
+package server
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"echotalk/internal/coach"
+	"echotalk/internal/config"
+	"echotalk/internal/live"
+	"echotalk/internal/platform"
+	"echotalk/internal/reflection"
+	"echotalk/internal/vocab"
+)
+
+//go:embed ui/*
+var uiFS embed.FS
+
+type Server struct {
+	cfgStore        *config.Store
+	vocabStore      *vocab.Store
+	reflectionStore *reflection.Store
+	analyzer        *coach.Analyzer
+	tts             *coach.TTSService
+	liveRelay       *live.Relay
+}
+
+func New(cfgStore *config.Store, vocabStore *vocab.Store, reflectionStore *reflection.Store, analyzer *coach.Analyzer, tts *coach.TTSService, liveRelay *live.Relay) *Server {
+	return &Server{
+		cfgStore:        cfgStore,
+		vocabStore:      vocabStore,
+		reflectionStore: reflectionStore,
+		analyzer:        analyzer,
+		tts:             tts,
+		liveRelay:       liveRelay,
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	sub, _ := fs.Sub(uiFS, "ui")
+	mux.Handle("/", http.FileServer(http.FS(sub)))
+
+	mux.Handle("/ws/live", s.liveRelay)
+	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("/api/scenarios", s.handleScenarios)
+	mux.HandleFunc("/api/models/gemini", s.handleListGeminiModels)
+	mux.HandleFunc("/api/coach/turn", s.handleCoachTurn)
+	mux.HandleFunc("/api/coach/shadow", s.handleShadow)
+	mux.HandleFunc("/api/coach/reflect", s.handleReflect)
+	mux.HandleFunc("/api/coach/annotate", s.handleAnnotate)
+	mux.HandleFunc("/api/coach/lookup", s.handleLookup)
+	mux.HandleFunc("/api/reflections", s.handleReflections)
+	mux.HandleFunc("/api/reflections/export", s.handleReflectionExport)
+	mux.HandleFunc("/api/tts", s.handleTTS)
+	mux.HandleFunc("/api/test-engine", s.handleTestEngine)
+	mux.HandleFunc("/api/vocab", s.handleVocab)
+	mux.HandleFunc("/api/vocab/export", s.handleVocabExport)
+	return mux
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		cfg := s.cfgStore.Get()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"settings":      cfg,
+			"dataDir":       s.cfgStore.DataDir(),
+			"detectedProxy": platform.DetectSystemProxy(),
+			"liveReady":     strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != "",
+		})
+	case http.MethodPost, http.MethodPut:
+		var next config.Settings
+		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+			writeErr(w, http.StatusBadRequest, "设置格式错误")
+			return
+		}
+		saved, err := s.cfgStore.Save(next)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"settings":  saved,
+			"liveReady": strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+		})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleScenarios(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scenarios": coach.Scenarios})
+}
+
+func (s *Server) handleListGeminiModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		APIKey   string `json:"apiKey"`
+		ProxyURL string `json:"proxyUrl"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(s.cfgStore.Get().Gemini.APIKey)
+	}
+	if apiKey == "" {
+		writeErr(w, http.StatusBadRequest, "请先填写 Gemini API Key，再点击拉取账号可用模型列表")
+		return
+	}
+
+	proxyOverride := strings.TrimSpace(req.ProxyURL)
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			Proxy: platform.ProxyFunc(func() string {
+				if proxyOverride != "" {
+					return proxyOverride
+				}
+				return s.cfgStore.Get().ProxyURL
+			}),
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	endpoint := "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=" + apiKey
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "拉取模型列表失败："+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	var payload struct {
+		Models []struct {
+			Name                       string   `json:"name"`
+			DisplayName                string   `json:"displayName"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		writeErr(w, http.StatusBadGateway, "解析 Google 返回失败")
+		return
+	}
+	if payload.Error != nil && payload.Error.Message != "" {
+		writeErr(w, http.StatusBadRequest, payload.Error.Message)
+		return
+	}
+
+	type modelItem struct {
+		ID          string `json:"id"`
+		DisplayName string `json:"displayName"`
+	}
+	var liveModels, coachModels []modelItem
+	for _, m := range payload.Models {
+		id := strings.TrimPrefix(m.Name, "models/")
+		low := strings.ToLower(id)
+		if !strings.Contains(low, "gemini") {
+			continue
+		}
+		// Exclude image-gen, embedding, robotics, pure-STT, pure-translate, and computer-use models
+		if strings.Contains(low, "embedding") ||
+			strings.Contains(low, "aqa") ||
+			strings.Contains(low, "imagen") ||
+			strings.Contains(low, "veo") ||
+			strings.Contains(low, "image") ||
+			strings.Contains(low, "nano-banana") ||
+			strings.Contains(low, "robotics") ||
+			strings.Contains(low, "computer-use") ||
+			strings.Contains(low, "transcribe") ||
+			strings.Contains(low, "live-translate") {
+			continue
+		}
+		supportsBidi := false
+		supportsGen := false
+		for _, meth := range m.SupportedGenerationMethods {
+			if strings.EqualFold(meth, "bidiGenerateContent") {
+				supportsBidi = true
+			}
+			if strings.EqualFold(meth, "generateContent") {
+				supportsGen = true
+			}
+		}
+		item := modelItem{ID: id, DisplayName: m.DisplayName}
+		if supportsBidi && !strings.Contains(low, "extended-thinking") {
+			liveModels = append(liveModels, item)
+		}
+		if supportsGen && !strings.Contains(low, "-tts") && !strings.Contains(low, "omni") {
+			coachModels = append(coachModels, item)
+		}
+	}
+
+	// Sort newest / best conversational & pronunciation-coach models first
+	modelRank := func(id string) int {
+		l := strings.ToLower(id)
+		score := 0
+		switch {
+		case l == "gemini-4-live":
+			score += 600
+		case l == "gemini-3.8-live":
+			score += 550
+		case strings.Contains(l, "gemini-4"):
+			score += 450
+		case strings.Contains(l, "gemini-3.8"):
+			score += 420
+		case strings.Contains(l, "gemini-3."):
+			score += 380
+		case strings.Contains(l, "gemini-3"):
+			score += 340
+		case strings.Contains(l, "gemini-2.5"):
+			score += 260
+		default:
+			score += 120
+		}
+		if strings.Contains(l, "neon") || strings.Contains(l, "flash") {
+			score += 25
+		} else if strings.Contains(l, "pro") || strings.Contains(l, "carbon") {
+			score += 20
+		}
+		if strings.Contains(l, "lite") || strings.Contains(l, "customtools") {
+			score -= 20
+		}
+		return score
+	}
+	sortModels := func(list []modelItem) {
+		sort.SliceStable(list, func(i, j int) bool {
+			ri, rj := modelRank(list[i].ID), modelRank(list[j].ID)
+			if ri != rj {
+				return ri > rj
+			}
+			return list[i].ID > list[j].ID
+		})
+	}
+	sortModels(liveModels)
+	sortModels(coachModels)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"liveModels":  liveModels,
+		"coachModels": coachModels,
+	})
+}
+
+func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req coach.TurnRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求数据过大或格式错误")
+		return
+	}
+	cfg := s.cfgStore.Get()
+	if cfg.EnableMentorMemory && s.reflectionStore != nil && strings.TrimSpace(req.MentorMemory) == "" {
+		req.MentorMemory = s.reflectionStore.BuildMemoryPrompt(2)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	res, err := s.analyzer.AnalyzeTurn(ctx, req, cfg)
+	if err != nil {
+		log.Printf("[coach] turn error (%dms): %v", time.Since(start).Milliseconds(), err)
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	log.Printf("[coach] turn ok engine=%s audio=%v coachOnly=%v score=%d (%dms)", res.EngineUsed, res.AudioAnalyzed, req.CoachOnly, res.PronunciationScore, time.Since(start).Milliseconds())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (s *Server) handleReflect(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req coach.ReflectionRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "对话记录格式错误")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	rec, err := s.analyzer.GenerateReflection(ctx, req, s.cfgStore.Get())
+	if err != nil {
+		log.Printf("[coach] reflect error (%dms): %v", time.Since(start).Milliseconds(), err)
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if s.reflectionStore != nil {
+		if saved, sErr := s.reflectionStore.Save(rec); sErr == nil {
+			rec = saved
+		}
+	}
+	log.Printf("[coach] reflect ok engine=%s turns=%d avg=%d (%dms)", rec.EngineUsed, rec.TurnCount, rec.AvgScore, time.Since(start).Milliseconds())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reflection": rec})
+}
+
+func (s *Server) handleAnnotate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req coach.AnnotateRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	res, err := s.analyzer.AnnotateMessage(ctx, req, s.cfgStore.Get())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req coach.WordLookupRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	res, err := s.analyzer.LookupWord(ctx, req, s.cfgStore.Get())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (s *Server) handleReflections(w http.ResponseWriter, r *http.Request) {
+	if s.reflectionStore == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reflections": []any{}, "memorySummary": ""})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		cfg := s.cfgStore.Get()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"reflections":   s.reflectionStore.List(),
+			"memoryActive":  cfg.EnableMentorMemory,
+			"memorySummary": s.reflectionStore.BuildMemoryPrompt(2),
+		})
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		removed, err := s.reflectionStore.Delete(id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleReflectionExport(w http.ResponseWriter, r *http.Request) {
+	if s.reflectionStore == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	id := r.URL.Query().Get("id")
+	rec, ok := s.reflectionStore.Get(id)
+	if !ok {
+		http.Error(w, "未找到该复盘记录", http.StatusNotFound)
+		return
+	}
+	md := reflection.ExportMarkdown(rec)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="echotalk-sage-%s.md"`, id))
+	_, _ = w.Write([]byte(md))
+}
+
+func (s *Server) handleShadow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req coach.ShadowRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 12<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "录音数据格式错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Second)
+	defer cancel()
+	res, err := s.analyzer.EvaluateShadowing(ctx, req, s.cfgStore.Get())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
+	text := r.URL.Query().Get("text")
+	lang := r.URL.Query().Get("lang")
+	accent := r.URL.Query().Get("accent")
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	data, ct, source, err := s.tts.Synthesize(ctx, text, lang, accent, s.cfgStore.Get())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-EchoTalk-TTS-Source", source)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleTestEngine(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Settings config.Settings `json:"settings"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	defer cancel()
+	res, err := s.analyzer.AnalyzeTurn(ctx, coach.TurnRequest{
+		Transcript: "Today I want to 练习一下 ordering ramen in Japanese.",
+		TargetLang: "en",
+		Level:      "intermediate",
+		ScenarioID: "daily_chat",
+	}, req.Settings)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"engineUsed": res.EngineUsed,
+		"rewrite":    res.NaturalRewrite,
+		"latencyMs":  time.Since(start).Milliseconds(),
+	})
+}
+
+func (s *Server) handleVocab(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "words": s.vocabStore.List()})
+	case http.MethodPost:
+		var in vocab.Entry
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, "词条格式错误")
+			return
+		}
+		entry, existed, err := s.vocabStore.Save(in)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry, "existed": existed})
+	case http.MethodPatch:
+		var req struct {
+			ID       string `json:"id"`
+			Mastered bool   `json:"mastered"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "更新格式错误")
+			return
+		}
+		entry, err := s.vocabStore.ToggleMastered(req.ID, req.Mastered)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": entry})
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		removed, err := s.vocabStore.Delete(id)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleVocabExport(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(r.URL.Query().Get("format"))
+	words := s.vocabStore.List()
+	dateStr := time.Now().Format("2006-01-02")
+	switch format {
+	case "csv":
+		data, err := vocab.ExportCSV(words)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="echotalk-vocab-%s.csv"`, dateStr))
+		_, _ = w.Write(data)
+	case "md":
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="echotalk-vocab-%s.md"`, dateStr))
+		_, _ = w.Write([]byte(vocab.ExportMarkdown(words)))
+	default:
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="echotalk-vocab-%s.json"`, dateStr))
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(words)
+	}
+}

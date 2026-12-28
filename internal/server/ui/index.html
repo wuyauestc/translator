@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EchoTalk 回声语伴 · 实时英日口语对话与纠音教练</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="shell">
+    <!-- Left Navigation & Scenarios -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-orb">🎙</div>
+        <div>
+          <div class="brand-name">EchoTalk</div>
+          <div class="brand-sub">回声语伴 · 英日口语纠音</div>
+        </div>
+      </div>
+
+      <nav class="nav-group" id="main-nav">
+        <button class="nav-item active" data-view="chat">🦉 智者对谈与剖析</button>
+        <button class="nav-item" data-view="archive">📜 修行档案 <span class="count-pill" id="archive-badge">0</span></button>
+        <button class="nav-item" data-view="vocab">★ 双语生词本 <span class="count-pill" id="vocab-badge">0</span></button>
+        <button class="nav-item" data-view="settings">⚙ 引擎与语音设置</button>
+      </nav>
+
+      <div class="side-section">
+        <div class="side-label">练习语种（随时可夹杂中文）</div>
+        <div class="lang-switch" id="lang-switch">
+          <button class="seg-btn active" data-lang="en">🇬🇧 英语</button>
+          <button class="seg-btn" data-lang="ja">🇯🇵 日语</button>
+          <button class="seg-btn" data-lang="mixed">🌐 混聊</button>
+        </div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-label">难度等级</div>
+        <select id="level-select" class="select">
+          <option value="beginner">入门慢速（A2 / JLPT N5-N4）</option>
+          <option value="intermediate" selected>日常自然（B1 / JLPT N3）</option>
+          <option value="advanced">进阶母语（C1 / JLPT N1）</option>
+        </select>
+      </div>
+
+      <div class="side-section scenarios-wrap">
+        <div class="side-label">沉浸口语场景</div>
+        <div class="scenario-list" id="scenario-list"></div>
+      </div>
+    </aside>
+
+    <!-- Main View: Chat & Sidecar Pronunciation Coach -->
+    <main class="workspace">
+      <!-- VIEW 1: LIVE / TURN CONVERSATION + PRONUNCIATION COACH -->
+      <section class="view active" id="view-chat">
+        <div class="chat-layout">
+          <!-- Conversation Column -->
+          <div class="chat-col">
+            <header class="top-bar">
+              <div class="mode-pills" id="mode-pills">
+                <button class="mode-btn active" data-mode="turn" title="按一下开始说，再按发送；支持波形级听音纠音、中英日混说、免 Key 也可先体验">🎙 回合精听教练</button>
+                <button class="mode-btn" data-mode="live" title="Gemini Live / OpenAI Realtime 低延迟全双工实时语音通话，随时插话打断">⚡ 实时语音通话 (Live)</button>
+              </div>
+              <div class="top-controls">
+                <select id="feedback-style" class="select compact-select" title="导师风格">
+                  <option value="sage">🦉 智者导师（深度剖析）</option>
+                  <option value="sidecar">💬 轻松语伴 + 侧栏纠音</option>
+                  <option value="strict">🎯 严师模式（语音中即时纠音）</option>
+                </select>
+                <label class="mini-check"><input type="checkbox" id="chk-show-zh" checked> 中文译文</label>
+                <button class="btn btn-sage" id="btn-reflect-session" title="让智者对整场对话做全局思维与发音复盘，并永久存入修行档案">🦉 智者复盘</button>
+                <button class="btn" id="btn-reset-chat">新对话</button>
+              </div>
+            </header>
+
+            <div class="live-banner" id="mode-hint-banner"></div>
+
+            <!-- Chat Messages -->
+            <div class="messages" id="messages"></div>
+
+            <!-- Bottom Voice & Text Input Dock -->
+            <div class="voice-dock">
+              <div class="mic-guard-bar">
+                <span style="font-weight:700;color:var(--text-2);">🛡 近场防串音</span>
+                <div class="meter-wrap" title="实时麦克风音量 vs 红色降噪门限线（低于红线的远处人声会被自动静音过滤）">
+                  <div class="meter-fill" id="mic-meter-fill"></div>
+                  <div class="meter-thresh" id="mic-meter-thresh" style="left:22%;"></div>
+                </div>
+                <input type="range" id="noise-gate-slider" class="gate-slider" min="6" max="80" value="22" title="调高可更强过滤 2-3 米外他人聊天声">
+                <span class="gate-pill" id="gate-state-pill">待机静音</span>
+                <label class="mini-check" style="margin-left:auto;" title="开启后，在 Live 通话中也必须按住空格键才送出人声，彻底杜绝周围他人聊天串音">
+                  <input type="checkbox" id="chk-live-ptt"> Live 按住空格说话（强防串音）
+                </label>
+              </div>
+
+              <div class="orb-row">
+                <div class="orb-wrap">
+                  <button class="voice-orb" id="btn-voice-main" type="button">
+                    <span class="orb-ring" id="orb-ring"></span>
+                    <span class="orb-icon" id="orb-icon">🎙</span>
+                  </button>
+                  <div class="orb-status">
+                    <strong id="orb-title">点击开麦说话（或按住空格键）</strong>
+                    <span id="orb-sub">大胆说英文或日语，卡壳时直接夹杂中文即可</span>
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                  <button type="button" class="ptt-hold-btn" id="btn-live-ptt-hold" hidden>🎙 按住说话（或空格）</button>
+                  <div class="live-interim" id="live-interim" hidden></div>
+                </div>
+              </div>
+
+              <div class="text-input-row">
+                <input type="text" id="text-input" class="input" placeholder="也可以直接输入中英/中日混说测试，如：Today I want to 练习一下 ordering ramen...">
+                <button class="btn btn-primary" id="btn-send-text">发送</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sidecar Wise Mentor Deep Analysis Column -->
+          <aside class="coach-col">
+            <div class="coach-header">
+              <div>
+                <h3>🦉 智者深度剖析</h3>
+                <p class="muted">拆解中式思维、双档母语表达、语气微差与语音要害</p>
+              </div>
+            </div>
+            <div class="coach-body" id="coach-panel">
+              <div class="coach-empty">
+                <div class="empty-emoji">🦉</div>
+                <h4>坐下来，从容说出第一句话</h4>
+                <p>无论你说纯英文、纯日语，还是<strong>「英/日夹杂中文」</strong>，智者导师都会在右侧为你细细拆解：</p>
+                <ul>
+                  <li><strong>中式思维 → 母语思维</strong>：讲清母语者为何换一种结构表达，给出<strong>日常地道版 + 优雅进阶版</strong>与语气微差</li>
+                  <li><strong>一条智者心法 & 核心突破口</strong>：少而精，指出改掉哪 1 处收益最大</li>
+                  <li><strong>原声 vs 标准音一键连播</strong>：耳朵直接听出重音、连读与日语长短音差别</li>
+                  <li><strong>气泡点词即查 & 整场复盘</strong>：点任意英/日单词即看语境微注；聊完点「🦉 智者复盘」自动沉淀修行档案</li>
+                </ul>
+                <div class="sample-prompts">
+                  <div class="side-label" style="margin-bottom:6px;">点一句体验智者深度剖析：</div>
+                  <button class="sample-btn" data-lang="en" data-text="Yesterday I went to 那个 图书馆 and read a very 有意思的 book.">🇬🇧 试一句中英混说</button>
+                  <button class="sample-btn" data-lang="ja" data-text="昨日、友達と一緒に 那个 拉面店 に行って、とても 好吃 だった！">🇯🇵 试一句中日混说</button>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 1.5: SAGE REFLECTION ARCHIVE & MENTOR MEMORY -->
+      <section class="view" id="view-archive">
+        <div class="subpage">
+          <header class="subpage-head">
+            <div>
+              <h2>📜 智者修行档案</h2>
+              <p class="muted">沉淀每次对话的思维拆解、发音根源与微练习目标，让导师越聊越懂你</p>
+            </div>
+            <label class="mini-check" style="background:var(--surface);padding:7px 12px;border-radius:10px;border:1px solid var(--border);">
+              <input type="checkbox" id="chk-mentor-memory" checked> 🧠 启用导师长期记忆（带入下次对话）
+            </label>
+          </header>
+
+          <div class="card sage-memory-card" id="mentor-memory-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <h4>🧠 智者当前记住的你的习惯与聚焦</h4>
+              <span class="badge-tag audio" id="memory-status-tag">长期记忆已开启</span>
+            </div>
+            <div id="mentor-memory-content" class="muted">完成一次对话并点击顶部「🦉 智者复盘」后，导师会自动记住你的核心薄弱点并在下次对谈中因材施教。</div>
+          </div>
+
+          <div id="archive-list" class="archive-list"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: VOCABULARY NOTEBOOK -->
+      <section class="view" id="view-vocab">
+        <div class="subpage">
+          <header class="subpage-head">
+            <div>
+              <h2>英日双语口语生词本</h2>
+              <p class="muted">对话中卡壳的中文表达与发错音的词汇，随时复习跟读</p>
+            </div>
+            <div class="top-controls">
+              <a class="btn" href="/api/vocab/export?format=csv" download>导出 CSV</a>
+              <a class="btn" href="/api/vocab/export?format=md" download>导出 MD</a>
+              <a class="btn" href="/api/vocab/export?format=json" download>备份 JSON</a>
+            </div>
+          </header>
+          <div class="vocab-toolbar">
+            <input type="search" id="vocab-search" class="input" placeholder="搜索词汇、假名、音标、释义或发音要点…">
+            <select id="vocab-lang-filter" class="select" style="width:130px;">
+              <option value="all">全部语种</option>
+              <option value="en">🇬🇧 英语</option>
+              <option value="ja">🇯🇵 日语</option>
+            </select>
+            <select id="vocab-status-filter" class="select" style="width:130px;">
+              <option value="all">全部状态</option>
+              <option value="learning">学习中</option>
+              <option value="mastered">已掌握</option>
+            </select>
+          </div>
+          <div id="vocab-grid" class="vocab-grid"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: SETTINGS -->
+      <section class="view" id="view-settings">
+        <div class="subpage">
+          <header class="subpage-head">
+            <div>
+              <h2>引擎、语音与代理设置</h2>
+              <p class="muted">强烈建议填入 Gemini API Key（免费额度即可解锁「真·听音波形纠音」与「Gemini Live 实时语音通话」）</p>
+            </div>
+            <button class="btn btn-primary" id="btn-save-settings">保存设置</button>
+          </header>
+
+          <div class="card">
+            <h3>1. 引擎优先级与 API Key</h3>
+            <div class="form-grid">
+              <div class="span-2">
+                <label>首选对话与纠音引擎</label>
+                <select id="set-engine" class="select">
+                  <option value="auto">智能自动（优先 Gemini 原生音频 → OpenAI → DeepSeek → 免费体验）</option>
+                  <option value="gemini">Google Gemini（最强原生听音纠音 + Live 实时语音）</option>
+                  <option value="openai">OpenAI（Realtime 实时语音 + GPT-4o Audio + 超拟真 TTS）</option>
+                  <option value="deepseek">DeepSeek（高性价比文本/转写混说对话与语法升级）</option>
+                  <option value="free">免费免 Key 体验模式（国内直连，无需 API Key）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="provider-block">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <h4>✨ Google Gemini（推荐 · 支持实时 Live 通话与直接听音频纠音）</h4>
+                <button type="button" class="btn" id="btn-fetch-gemini-models" style="padding:5px 10px;font-size:12px;">🔄 拉取账号可用模型</button>
+              </div>
+              <div class="form-grid">
+                <div class="span-2"><label>Gemini API Key</label><input type="password" id="set-gemini-key" class="input" placeholder="AIza..."></div>
+                <div>
+                  <label>Live 实时语音模型（点下拉查看全部可用模型）</label>
+                  <select id="select-gemini-live" class="select" style="margin-bottom:6px;"></select>
+                  <input type="text" id="set-gemini-live" class="input" placeholder="或直接手填模型 ID">
+                </div>
+                <div>
+                  <label>纠音分析模型（点下拉查看全部可用模型）</label>
+                  <select id="select-gemini-coach" class="select" style="margin-bottom:6px;"></select>
+                  <input type="text" id="set-gemini-coach" class="input" placeholder="或直接手填模型 ID">
+                </div>
+                <div>
+                  <label>Gemini 声线</label>
+                  <select id="set-gemini-voice" class="select">
+                    <option value="Aoede">Aoede（温和清晰女声）</option>
+                    <option value="Kore">Kore（沉稳自然女声）</option>
+                    <option value="Puck">Puck（活泼阳光男声）</option>
+                    <option value="Charon">Charon（磁性低沉男声）</option>
+                    <option value="Fenrir">Fenrir（厚实自然男声）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="muted" id="gemini-models-status"></div>
+            </div>
+
+            <div class="provider-block">
+              <h4>🎙 OpenAI（支持 Realtime 实时语音 + OpenAI TTS 真人播音）</h4>
+              <div class="form-grid">
+                <div><label>OpenAI API Key</label><input type="password" id="set-openai-key" class="input" placeholder="sk-..."></div>
+                <div><label>Base URL</label><input type="url" id="set-openai-url" class="input" placeholder="https://api.openai.com/v1"></div>
+                <div><label>Realtime 实时模型</label><input type="text" id="set-openai-rt" class="input" placeholder="gpt-4o-realtime-preview"></div>
+                <div>
+                  <label>OpenAI 声线</label>
+                  <select id="set-openai-voice" class="select">
+                    <option value="coral">Coral（亲切自然女声）</option>
+                    <option value="nova">Nova（温暖主播女声）</option>
+                    <option value="shimmer">Shimmer（清亮女声）</option>
+                    <option value="alloy">Alloy（中性自然）</option>
+                    <option value="onyx">Onyx（沉稳男声）</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="provider-block">
+              <h4>💬 DeepSeek（国内直连，适合文本/转写混说对话与地道改写）</h4>
+              <div class="form-grid">
+                <div><label>DeepSeek API Key</label><input type="password" id="set-deepseek-key" class="input" placeholder="sk-..."></div>
+                <div><label>模型名称</label><input type="text" id="set-deepseek-model" class="input" placeholder="deepseek-chat"></div>
+                <div class="span-2"><label>Base URL</label><input type="url" id="set-deepseek-url" class="input" placeholder="https://api.deepseek.com/v1"></div>
+              </div>
+            </div>
+
+            <div class="test-bar">
+              <button class="btn" id="btn-test-engine">⚡ 测试中英混说引擎连接</button>
+              <span id="test-engine-out" class="muted"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>2. 语音播放与网络代理</h3>
+            <div class="form-grid">
+              <div>
+                <label>英语标准示范口音</label>
+                <select id="set-accent" class="select">
+                  <option value="us">美式英语 (US)</option>
+                  <option value="uk">英式英语 (UK)</option>
+                </select>
+              </div>
+              <div>
+                <label>默认朗读语速</label>
+                <select id="set-rate" class="select">
+                  <option value="0.85">0.85x 清晰偏慢</option>
+                  <option value="1">1.0x 标准语速</option>
+                  <option value="1.15">1.15x 自然偏快</option>
+                </select>
+              </div>
+              <div class="span-2">
+                <label>自定义代理（留空将自动读取 Mac / Windows 系统代理）</label>
+                <input type="text" id="set-proxy" class="input" placeholder="例如 http://127.0.0.1:7890">
+                <div class="muted" id="proxy-info" style="margin-top:4px;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Dedicated Shadowing Practice Modal -->
+  <div class="modal-bg" id="shadow-modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>🎙 跟读纠音挑战</h3>
+        <button class="mini-btn" id="btn-close-shadow">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="shadow-ref" id="shadow-ref-text"></div>
+        <div class="shadow-sub" id="shadow-ref-sub"></div>
+        <div class="shadow-controls">
+          <button class="btn" id="btn-shadow-listen">🔊 标准示范</button>
+          <button class="btn" id="btn-shadow-slow">0.75x 慢速跟读</button>
+          <button class="btn btn-primary" id="btn-shadow-record">🎙 点击开始跟读录音</button>
+        </div>
+        <div id="shadow-result" class="shadow-result" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sage Session Reflection Modal -->
+  <div class="modal-bg" id="reflection-modal" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>🦉 本轮智者深度复盘</h3>
+        <button class="mini-btn" id="btn-close-reflection">✕</button>
+      </div>
+      <div class="modal-body modal-scroll" id="reflection-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Click-to-Lookup Word Popover -->
+  <div class="word-popover" id="word-popover" hidden></div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="audio-engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

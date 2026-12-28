@@ -1,0 +1,240 @@
+package coach
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"echotalk/internal/config"
+)
+
+type TTSService struct {
+	client *http.Client
+	mu     sync.Mutex
+	cache  map[string]cachedAudio
+}
+
+type cachedAudio struct {
+	data []byte
+	ct   string
+}
+
+func NewTTSService(client *http.Client) *TTSService {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	return &TTSService{
+		client: client,
+		cache:  make(map[string]cachedAudio),
+	}
+}
+
+func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, cfg config.Settings) ([]byte, string, string, error) {
+	clean := strings.TrimSpace(text)
+	if clean == "" {
+		return nil, "", "", errors.New("朗读内容为空")
+	}
+	if len([]rune(clean)) > 360 {
+		clean = string([]rune(clean)[:360])
+	}
+	if accent == "" {
+		accent = cfg.EnglishAccent
+	}
+	if accent == "" {
+		accent = "us"
+	}
+	if lang == "" || lang == "mixed" {
+		lang = inferSpeechLang(clean)
+	}
+
+	cacheKey := fmt.Sprintf("%s|%s|%s|%v", lang, accent, clean, strings.TrimSpace(cfg.OpenAI.APIKey) != "")
+	t.mu.Lock()
+	if hit, ok := t.cache[cacheKey]; ok {
+		t.mu.Unlock()
+		return hit.data, hit.ct, "cache", nil
+	}
+	t.mu.Unlock()
+
+	// 1. If OpenAI API Key is configured, use OpenAI Neural TTS for studio-grade human voice
+	if strings.TrimSpace(cfg.OpenAI.APIKey) != "" {
+		if data, ct, err := t.fetchOpenAITTS(ctx, clean, cfg.OpenAI); err == nil && len(data) > 300 {
+			t.putCache(cacheKey, data, ct)
+			return data, ct, "openai-tts", nil
+		}
+	}
+
+	// 2. Free Broadcast Cascade: Youdao Studio (short phrases/words) + Google Cloud TTS (words & full sentences)
+	words := strings.Fields(clean)
+	isShortEn := lang == "en" && len(words) <= 3 && len(clean) <= 42
+	isShortJa := lang == "ja" && len([]rune(clean)) <= 16 && !strings.ContainsAny(clean, "。！？\n")
+
+	type cand struct {
+		url    string
+		source string
+	}
+	var cands []cand
+
+	switch lang {
+	case "ja":
+		if isShortJa {
+			cands = append(cands, cand{
+				url:    "https://dict.youdao.com/dictvoice?le=jap&audio=" + url.QueryEscape(clean),
+				source: "youdao-jp",
+			})
+		}
+		cands = append(cands, cand{
+			url:    "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ja&q=" + url.QueryEscape(truncateRunes(clean, 180)),
+			source: "google-ja",
+		})
+		if !isShortJa {
+			stripped := strings.NewReplacer("。", " ", "！", " ", "？", " ", "、", " ").Replace(clean)
+			cands = append(cands, cand{
+				url:    "https://dict.youdao.com/dictvoice?le=jap&audio=" + url.QueryEscape(truncateRunes(stripped, 42)),
+				source: "youdao-jp",
+			})
+		}
+	case "zh", "zh-CN":
+		cands = append(cands, cand{
+			url:    "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=zh-CN&q=" + url.QueryEscape(truncateRunes(clean, 180)),
+			source: "google-zh",
+		})
+	default:
+		yType := "2"
+		gTl := "en-US"
+		if accent == "uk" {
+			yType = "1"
+			gTl = "en-GB"
+		}
+		if isShortEn {
+			cands = append(cands, cand{
+				url:    fmt.Sprintf("https://dict.youdao.com/dictvoice?audio=%s&type=%s", url.QueryEscape(clean), yType),
+				source: "youdao-" + accent,
+			})
+		}
+		cands = append(cands, cand{
+			url:    fmt.Sprintf("https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=%s&q=%s", gTl, url.QueryEscape(truncateRunes(clean, 180))),
+			source: "google-" + accent,
+		})
+	}
+
+	var lastErr error
+	for _, c := range cands {
+		data, ct, err := t.fetchAudioURL(ctx, c.url)
+		if err == nil && len(data) > 300 {
+			t.putCache(cacheKey, data, ct)
+			return data, ct, c.source, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("TTS 音频获取失败")
+	}
+	return nil, "", "", lastErr
+}
+
+func (t *TTSService) putCache(k string, data []byte, ct string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.cache) > 120 {
+		t.cache = make(map[string]cachedAudio)
+	}
+	t.cache[k] = cachedAudio{data: data, ct: ct}
+}
+
+func (t *TTSService) fetchOpenAITTS(ctx context.Context, text string, oai config.OpenAIConfig) ([]byte, string, error) {
+	base := strings.TrimRight(oai.BaseURL, "/")
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	voice := oai.Voice
+	if voice == "" {
+		voice = "coral"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"model":           "gpt-4o-mini-tts",
+		"voice":           voice,
+		"input":           text,
+		"response_format": "mp3",
+	})
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, base+"/audio/speech", bytes.NewReader(payload))
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(oai.APIKey))
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("OpenAI TTS HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	return data, "audio/mpeg", err
+}
+
+func (t *TTSService) fetchAudioURL(ctx context.Context, endpoint string) ([]byte, string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if resp.StatusCode != http.StatusOK || (!strings.Contains(ct, "audio") && !strings.Contains(ct, "octet-stream")) {
+		return nil, "", fmt.Errorf("HTTP %d (%s)", resp.StatusCode, ct)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	if !strings.Contains(ct, "audio") {
+		ct = "audio/mpeg"
+	}
+	return data, strings.Split(ct, ";")[0], nil
+}
+
+func inferSpeechLang(s string) string {
+	for _, r := range s {
+		if r >= 0x3040 && r <= 0x30FF {
+			return "ja"
+		}
+	}
+	var han, latin int
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			han++
+		} else if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+			latin++
+		}
+	}
+	if han > latin {
+		return "zh-CN"
+	}
+	return "en"
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}

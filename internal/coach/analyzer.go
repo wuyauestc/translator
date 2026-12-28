@@ -1,0 +1,838 @@
+package coach
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"echotalk/internal/config"
+)
+
+type HistoryTurn struct {
+	Role string `json:"role"` // user | assistant
+	Text string `json:"text"`
+}
+
+type TurnRequest struct {
+	AudioBase64   string        `json:"audioBase64"`
+	AudioMime     string        `json:"audioMime"` // audio/wav or audio/webm
+	Transcript    string        `json:"transcript"`
+	TargetLang    string        `json:"targetLang"`    // en | ja | mixed
+	Level         string        `json:"level"`
+	FeedbackStyle string        `json:"feedbackStyle"` // sage | sidecar | strict
+	ScenarioID    string        `json:"scenarioId"`
+	CoachOnly     bool          `json:"coachOnly"` // true when running as Track B alongside Live WS
+	MentorMemory  string        `json:"mentorMemory,omitempty"`
+	History       []HistoryTurn `json:"history"`
+}
+
+type CodeSwitchFix struct {
+	Chinese     string `json:"chinese"`
+	Target      string `json:"target"`
+	Reading     string `json:"reading"`
+	Explanation string `json:"explanation"`
+}
+
+type PronunciationIssue struct {
+	Word      string `json:"word"`
+	HeardAs   string `json:"heardAs"`
+	Standard  string `json:"standard"` // IPA or Kana + Pitch Accent
+	IssueType string `json:"issueType"`
+	Tip       string `json:"tip"`
+}
+
+type VocabSuggestion struct {
+	Word        string `json:"word"`
+	Lang        string `json:"lang"`
+	Reading     string `json:"reading"`
+	Phonetic    string `json:"phonetic"`
+	Translation string `json:"translation"`
+	Tip         string `json:"tip"`
+}
+
+type TurnResponse struct {
+	UserHeard            string               `json:"userHeard"`
+	DetectedTargetLang   string               `json:"detectedTargetLang"` // en | ja
+	AudioAnalyzed        bool                 `json:"audioAnalyzed"`      // true when actual audio waveform was analyzed!
+	NaturalRewrite       string               `json:"naturalRewrite"`
+	NaturalRewriteKana   string               `json:"naturalRewriteKana"`
+	NaturalRewriteRomaji string               `json:"naturalRewriteRomaji"`
+	NaturalRewriteZh     string               `json:"naturalRewriteZh"`
+	ElevatedRewrite      string               `json:"elevatedRewrite"`     // Refined / eloquent native phrasing
+	ElevatedRewriteKana  string               `json:"elevatedRewriteKana"` // Kana reading if Japanese
+	ElevatedRewriteZh    string               `json:"elevatedRewriteZh"`   // Chinese nuance translation
+	NuanceDiff           string               `json:"nuanceDiff"`          // Difference in tone/nuance between natural & elevated
+	MindsetShift         string               `json:"mindsetShift"`        // Chinese literal habit -> native thinking shift
+	TopPriorityFix       string               `json:"topPriorityFix"`      // The single highest-leverage improvement right now
+	SageInsight          string               `json:"sageInsight"`         // One warm, illuminating language/cultural principle
+	CodeSwitchFixes      []CodeSwitchFix      `json:"codeSwitchFixes"`
+	PronunciationScore   int                  `json:"pronunciationScore"`
+	AccuracyScore        int                  `json:"accuracyScore"`
+	FluencyScore         int                  `json:"fluencyScore"`
+	IntonationScore      int                  `json:"intonationScore"`
+	PronunciationSummary string               `json:"pronunciationSummary"`
+	PronunciationIssues  []PronunciationIssue `json:"pronunciationIssues"`
+	AIReply              string               `json:"aiReply"`
+	AIReplyReading       string               `json:"aiReplyReading"`
+	AIReplyRomaji        string               `json:"aiReplyRomaji"`
+	AIReplyZh            string               `json:"aiReplyZh"`
+	VocabSuggestions     []VocabSuggestion    `json:"vocabSuggestions"`
+	EngineUsed           string               `json:"engineUsed"`
+}
+
+type ShadowRequest struct {
+	TargetSentence string `json:"targetSentence"`
+	TargetLang     string `json:"targetLang"`
+	AudioBase64    string `json:"audioBase64"`
+	AudioMime      string `json:"audioMime"`
+	Transcript     string `json:"transcript"`
+}
+
+type ShadowResponse struct {
+	Score        int                  `json:"score"`
+	Passed       bool                 `json:"passed"`
+	AudioAnalyzed bool                `json:"audioAnalyzed"`
+	HeardAs      string               `json:"heardAs"`
+	Feedback     string               `json:"feedback"`
+	Issues       []PronunciationIssue `json:"issues"`
+	EngineUsed   string               `json:"engineUsed"`
+}
+
+type Analyzer struct {
+	client *http.Client
+}
+
+func NewAnalyzer(client *http.Client) *Analyzer {
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	return &Analyzer{client: client}
+}
+
+func (a *Analyzer) doJSON(ctx context.Context, method, endpoint string, headers map[string]string, body any, out any) error {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "EchoTalk/1.0")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 6<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := string(data)
+		if len(snippet) > 220 {
+			snippet = snippet[:220]
+		}
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet))
+	}
+	return json.Unmarshal(data, out)
+}
+
+func extractJSONObject(raw string) []byte {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, "```"); idx != -1 {
+		s = strings.TrimPrefix(s[idx+3:], "json")
+		s = strings.TrimPrefix(s, "JSON")
+		if end := strings.Index(s, "```"); end != -1 {
+			s = s[:end]
+		}
+	}
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start != -1 && end > start {
+		return []byte(s[start : end+1])
+	}
+	return []byte(s)
+}
+
+func (a *Analyzer) resolveProvider(cfg config.Settings) string {
+	switch cfg.Engine {
+	case "gemini":
+		if strings.TrimSpace(cfg.Gemini.APIKey) != "" {
+			return "gemini"
+		}
+	case "openai":
+		if strings.TrimSpace(cfg.OpenAI.APIKey) != "" {
+			return "openai"
+		}
+	case "deepseek":
+		if strings.TrimSpace(cfg.DeepSeek.APIKey) != "" {
+			return "deepseek"
+		}
+	case "free":
+		return "free"
+	}
+	// Auto priority: Gemini (best multimodal audio) -> OpenAI -> DeepSeek -> Free
+	if strings.TrimSpace(cfg.Gemini.APIKey) != "" {
+		return "gemini"
+	}
+	if strings.TrimSpace(cfg.OpenAI.APIKey) != "" {
+		return "openai"
+	}
+	if strings.TrimSpace(cfg.DeepSeek.APIKey) != "" {
+		return "deepseek"
+	}
+	return "free"
+}
+
+func buildCoachPrompt(req TurnRequest, hasAudio bool) string {
+	sc := FindScenario(req.ScenarioID)
+	langDesc := "English (en)"
+	if req.TargetLang == "ja" {
+		langDesc = "Japanese (ja)"
+	} else if req.TargetLang == "mixed" {
+		langDesc = "English or Japanese (auto-match whichever foreign language the user is mainly practicing; if mostly Chinese, translate/coach into Japanese if Japanese words appear, otherwise English)"
+	}
+
+	var histBuf strings.Builder
+	start := 0
+	if len(req.History) > 6 {
+		start = len(req.History) - 6
+	}
+	for _, h := range req.History[start:] {
+		histBuf.WriteString(fmt.Sprintf("%s: %s\n", h.Role, h.Text))
+	}
+
+	audioInstr := `You are receiving the learner's ACTUAL VOICE AUDIO recording!
+Listen carefully to their real pronunciation waveform (vowel quality, consonants like /θ/ /r/ /l/ /v/, English word stress & linking; Japanese long vowels 長音, geminate 促音 っ, voiced/unvoiced 清浊音, and pitch accent).
+Do NOT ignore pronunciation flaws just because you can guess the intended word! Give honest, encouraging, actionable phonetic tips in Chinese.`
+	if !hasAudio {
+		audioInstr = `You are receiving text/STT transcript (no raw audio waveform). Do NOT fabricate audio errors; instead point out 1-2 words in the target sentence that Chinese learners commonly mispronounce (with IPA or Japanese Kana/pitch accent tips), and set pronunciationScore around 80 if text is clear.`
+	}
+
+	replyInstr := fmt.Sprintf(`Also generate a calm, warm, thoughtful spoken reply in the target language (%s) as a wise bilingual scholar continuing the scenario "%s" (%s), 2-3 graceful sentences matching level "%s", ending with one illuminating open-ended question (avoid hollow generic praise).`, langDesc, sc.Title, sc.RolePrompt, req.Level)
+	if req.CoachOnly {
+		replyInstr = `CoachOnly mode is TRUE: leave aiReply, aiReplyReading, aiReplyRomaji, aiReplyZh as empty strings and focus 100% on deep, insightful Sage pronunciation, mindset, and code-switching analysis.`
+	}
+
+	memBlock := ""
+	if strings.TrimSpace(req.MentorMemory) != "" {
+		memBlock = "\n" + strings.TrimSpace(req.MentorMemory) + "\n"
+	}
+
+	return fmt.Sprintf(`You are EchoTalk's Wise Language Mentor — a calm, warm, deeply perceptive English & Japanese scholar teaching a native Chinese learner over tea.
+Target language: %s. Learner level: %s.
+CODE-SWITCHING: The learner frequently mixes Mandarin Chinese into English or Japanese speech when they forget a word (e.g. "I went to 那个 图书馆 yesterday" or "昨日 那个 电影 を見ました"). Understand everything effortlessly!
+TEACHING VOICE (WISE SCHOLAR):
+- Be warm, unhurried, lucid, and insightful — never robotic or preachy, never hollow flattery.
+- Cut straight to the underlying "why": explain the mindset shift between Chinese phrasing and native %s intuition, distinguish everyday vs. refined nuance, and spotlight the ONE highest-leverage improvement.
+%s
+%s%s
+Recent conversation:
+%s
+Optional transcript hint from client: %q
+
+Return STRICTLY valid JSON (no markdown outside JSON) with these exact keys:
+{
+  "userHeard": "exact transcription of what user said, preserving any mixed Chinese",
+  "detectedTargetLang": "en or ja",
+  "naturalRewrite": "everyday idiomatic target-language version of the user's utterance (seamlessly replacing any mixed Chinese)",
+  "naturalRewriteKana": "if Japanese, full Hiragana/Katakana reading of naturalRewrite; else empty string",
+  "naturalRewriteRomaji": "if Japanese, Hepburn Romaji of naturalRewrite; else empty string",
+  "naturalRewriteZh": "natural Chinese meaning of naturalRewrite",
+  "elevatedRewrite": "a more graceful, eloquent, or vivid native-level version of the same thought",
+  "elevatedRewriteKana": "if Japanese, full Kana reading of elevatedRewrite; else empty string",
+  "elevatedRewriteZh": "Chinese rendering capturing the subtle elevated tone",
+  "nuanceDiff": "1-2 concise Chinese sentences contrasting the subtle feel/occasion of naturalRewrite vs elevatedRewrite",
+  "mindsetShift": "1-2 insightful Chinese sentences dissecting the Chinese-thinking habit vs native word-order/verb/perspective logic behind this sentence",
+  "topPriorityFix": "the SINGLE highest-leverage pronunciation or phrasing fix right now (<= 45 Chinese chars)",
+  "sageInsight": "1 warm, illuminating Chinese takeaway — a reusable linguistic principle, etymology, rhythm rule, or English/Japanese cultural nuance",
+  "codeSwitchFixes": [
+    {"chinese": "the Chinese phrase user mixed in", "target": "idiomatic English or Japanese replacement", "reading": "IPA or Japanese Kana", "explanation": "short Chinese tip <= 25 chars"}
+  ],
+  "pronunciationScore": 85,
+  "accuracyScore": 84,
+  "fluencyScore": 86,
+  "intonationScore": 83,
+  "pronunciationSummary": "1-2 warm, concrete Chinese sentences summarizing vocal strengths and the key acoustic adjustment",
+  "pronunciationIssues": [
+    {"word": "specific word", "heardAs": "what it sounded like or common pitfall", "standard": "IPA e.g. /θruː/ or Kana+pitch e.g. きって [0]", "issueType": "重音/元音/连读/长短音/促音/音调", "tip": "actionable Chinese mouth/tongue/rhythm tip <= 40 chars"}
+  ],
+  "aiReply": "calm, thoughtful conversational reply in target language (or empty if coachOnly)",
+  "aiReplyReading": "if Japanese reply, Hiragana reading; else empty",
+  "aiReplyRomaji": "if Japanese reply, Romaji; else empty",
+  "aiReplyZh": "Chinese translation of aiReply",
+  "vocabSuggestions": [
+    {"word": "useful word/phrase", "lang": "en or ja", "reading": "Japanese Kana if ja else empty", "phonetic": "IPA or Romaji", "translation": "concise Chinese meaning", "tip": "short usage/pronunciation note"}
+  ]
+}`, langDesc, req.Level, langDesc, audioInstr, replyInstr, memBlock, histBuf.String(), req.Transcript)
+}
+
+func (a *Analyzer) AnalyzeTurn(ctx context.Context, req TurnRequest, cfg config.Settings) (TurnResponse, error) {
+	if strings.TrimSpace(req.AudioBase64) == "" && strings.TrimSpace(req.Transcript) == "" {
+		return TurnResponse{}, errors.New("请先说话录音或输入内容")
+	}
+	provider := a.resolveProvider(cfg)
+	hasAudio := strings.TrimSpace(req.AudioBase64) != ""
+
+	switch provider {
+	case "gemini":
+		return a.analyzeWithGemini(ctx, req, cfg, hasAudio)
+	case "openai":
+		return a.analyzeWithOpenAI(ctx, req, cfg, hasAudio)
+	case "deepseek":
+		return a.analyzeWithDeepSeek(ctx, req, cfg)
+	default:
+		return a.analyzeFreeDemo(ctx, req)
+	}
+}
+
+func (a *Analyzer) analyzeWithGemini(ctx context.Context, req TurnRequest, cfg config.Settings, hasAudio bool) (TurnResponse, error) {
+	model := cfg.Gemini.CoachModel
+	if model == "" {
+		model = "gemini-3.8-flash"
+	}
+	prompt := buildCoachPrompt(req, hasAudio)
+	parts := []any{map[string]any{"text": prompt}}
+	if hasAudio {
+		mime := req.AudioMime
+		if mime == "" {
+			mime = "audio/wav"
+		}
+		parts = append(parts, map[string]any{
+			"inlineData": map[string]string{
+				"mimeType": mime,
+				"data":     stripDataURLPrefix(req.AudioBase64),
+			},
+		})
+	}
+
+	endpoint := fmt.Sprintf(
+		"https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s",
+		url.PathEscape(model),
+		url.QueryEscape(strings.TrimSpace(cfg.Gemini.APIKey)),
+	)
+	genCfg := map[string]any{
+		"temperature":      0.3,
+		"responseMimeType": "application/json",
+	}
+	lowModel := strings.ToLower(model)
+	if strings.Contains(lowModel, "gemini-4") || strings.Contains(lowModel, "gemini-3") {
+		genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": "low"}
+	}
+	payload := map[string]any{
+		"contents":         []map[string]any{{"role": "user", "parts": parts}},
+		"generationConfig": genCfg,
+	}
+	var resp struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	err := a.doJSON(ctx, http.MethodPost, endpoint, map[string]string{"Content-Type": "application/json"}, payload, &resp)
+	if err != nil && strings.Contains(err.Error(), "HTTP 400") && genCfg["thinkingConfig"] != nil {
+		delete(genCfg, "thinkingConfig")
+		err = a.doJSON(ctx, http.MethodPost, endpoint, map[string]string{"Content-Type": "application/json"}, payload, &resp)
+	}
+	if err != nil {
+		return TurnResponse{}, fmt.Errorf("Gemini 分析失败: %w", err)
+	}
+	if len(resp.Candidates) == 0 {
+		return TurnResponse{}, errors.New("Gemini 未返回有效分析结果")
+	}
+	var sb strings.Builder
+	for _, p := range resp.Candidates[0].Content.Parts {
+		sb.WriteString(p.Text)
+	}
+	var out TurnResponse
+	if err := json.Unmarshal(extractJSONObject(sb.String()), &out); err != nil {
+		return TurnResponse{}, fmt.Errorf("Gemini JSON 解析失败: %w", err)
+	}
+	out.AudioAnalyzed = hasAudio
+	out.EngineUsed = "gemini:" + model
+	if out.DetectedTargetLang == "" {
+		out.DetectedTargetLang = defaultLang(req.TargetLang)
+	}
+	return out, nil
+}
+
+func (a *Analyzer) analyzeWithOpenAI(ctx context.Context, req TurnRequest, cfg config.Settings, hasAudio bool) (TurnResponse, error) {
+	base := strings.TrimRight(cfg.OpenAI.BaseURL, "/")
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	headers := map[string]string{
+		"Content-Type":  "application/json",
+		"Authorization": "Bearer " + strings.TrimSpace(cfg.OpenAI.APIKey),
+	}
+
+	// First try true audio input with gpt-4o-audio-preview when WAV audio is present
+	if hasAudio && (req.AudioMime == "" || strings.Contains(req.AudioMime, "wav")) {
+		prompt := buildCoachPrompt(req, true)
+		payload := map[string]any{
+			"model":       "gpt-4o-mini-audio-preview",
+			"modalities":  []string{"text"},
+			"temperature": 0.3,
+			"messages": []any{
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "text", "text": prompt},
+						map[string]any{
+							"type": "input_audio",
+							"input_audio": map[string]string{
+								"data":   stripDataURLPrefix(req.AudioBase64),
+								"format": "wav",
+							},
+						},
+					},
+				},
+			},
+		}
+		var resp struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err := a.doJSON(ctx, http.MethodPost, base+"/chat/completions", headers, payload, &resp); err == nil && len(resp.Choices) > 0 {
+			var out TurnResponse
+			if json.Unmarshal(extractJSONObject(resp.Choices[0].Message.Content), &out) == nil && (out.NaturalRewrite != "" || out.AIReply != "") {
+				out.AudioAnalyzed = true
+				out.EngineUsed = "openai:gpt-4o-mini-audio-preview"
+				if out.DetectedTargetLang == "" {
+					out.DetectedTargetLang = defaultLang(req.TargetLang)
+				}
+				return out, nil
+			}
+		}
+	}
+
+	// Fallback: standard OpenAI text chat completions using transcript
+	if strings.TrimSpace(req.Transcript) == "" {
+		return TurnResponse{}, errors.New("当前 OpenAI 端点不支持直接音频输入，且未检测到文字转录。请在 Chrome 浏览器开启麦克风语音识别，或改用 Gemini API Key 进行原生听音纠音。")
+	}
+	model := cfg.OpenAI.CoachModel
+	if model == "" {
+		model = "gpt-4o-mini"
+	}
+	return a.callTextCoachOpenAICompat(ctx, base, cfg.OpenAI.APIKey, model, "openai:"+model, req)
+}
+
+func (a *Analyzer) analyzeWithDeepSeek(ctx context.Context, req TurnRequest, cfg config.Settings) (TurnResponse, error) {
+	if strings.TrimSpace(req.Transcript) == "" {
+		return TurnResponse{}, errors.New("DeepSeek 仅支持文本/语音转文字模式：请使用 Chrome 浏览器说话（自动转写）或直接输入混说文本；如需直接听音波形纠音请配置 Gemini API Key。")
+	}
+	base := strings.TrimRight(cfg.DeepSeek.BaseURL, "/")
+	if base == "" {
+		base = "https://api.deepseek.com/v1"
+	}
+	model := cfg.DeepSeek.Model
+	if model == "" {
+		model = "deepseek-chat"
+	}
+	return a.callTextCoachOpenAICompat(ctx, base, cfg.DeepSeek.APIKey, model, "deepseek:"+model, req)
+}
+
+func (a *Analyzer) callTextCoachOpenAICompat(ctx context.Context, base, apiKey, model, tag string, req TurnRequest) (TurnResponse, error) {
+	prompt := buildCoachPrompt(req, false)
+	payload := map[string]any{
+		"model":           model,
+		"temperature":     0.3,
+		"response_format": map[string]string{"type": "json_object"},
+		"messages": []any{
+			map[string]string{"role": "system", "content": "You are EchoTalk bilingual speaking coach. Return strictly valid JSON."},
+			map[string]string{"role": "user", "content": prompt},
+		},
+	}
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	headers := map[string]string{
+		"Content-Type":  "application/json",
+		"Authorization": "Bearer " + strings.TrimSpace(apiKey),
+	}
+	if err := a.doJSON(ctx, http.MethodPost, base+"/chat/completions", headers, payload, &resp); err != nil {
+		return TurnResponse{}, err
+	}
+	if len(resp.Choices) == 0 {
+		return TurnResponse{}, errors.New("AI 未返回有效内容")
+	}
+	var out TurnResponse
+	if err := json.Unmarshal(extractJSONObject(resp.Choices[0].Message.Content), &out); err != nil {
+		return TurnResponse{}, fmt.Errorf("AI 返回格式解析失败: %w", err)
+	}
+	out.AudioAnalyzed = false
+	out.EngineUsed = tag
+	if out.UserHeard == "" {
+		out.UserHeard = req.Transcript
+	}
+	if out.DetectedTargetLang == "" {
+		out.DetectedTargetLang = defaultLang(req.TargetLang)
+	}
+	return out, nil
+}
+
+// Zero-Key Free Demo Coach: translates mixed zh+en/ja into clean target language + gives interactive reply!
+func (a *Analyzer) analyzeFreeDemo(ctx context.Context, req TurnRequest) (TurnResponse, error) {
+	text := strings.TrimSpace(req.Transcript)
+	if text == "" {
+		return TurnResponse{}, errors.New("当前处于「免费免 Key 体验模式」：请允许浏览器语音识别说话或直接输入中英/中日混说句子。填入 Gemini API Key 即可解锁「真·波形听音纠音 + 实时全双工语音对话」！")
+	}
+
+	targetLang := defaultLang(req.TargetLang)
+	if req.TargetLang == "mixed" {
+		if hasKana(text) {
+			targetLang = "ja"
+		} else {
+			targetLang = "en"
+		}
+	}
+
+	tl := "en"
+	if targetLang == "ja" {
+		tl = "ja"
+	}
+	rewrite, romaji, err := a.freeTranslate(ctx, text, "auto", tl)
+	if err != nil {
+		rewrite = text
+	}
+	zhMeaning, _, _ := a.freeTranslate(ctx, rewrite, tl, "zh-CN")
+	if zhMeaning == "" {
+		zhMeaning = text
+	}
+
+	// Detect mixed Chinese segments for helpful code-switch card
+	reZh := regexp.MustCompile(`[\p{Han}]{2,12}`)
+	var fixes []CodeSwitchFix
+	if targetLang == "en" {
+		for _, seg := range reZh.FindAllString(text, 3) {
+			enSeg, _, tErr := a.freeTranslate(ctx, seg, "zh-CN", "en")
+			if tErr == nil && enSeg != "" {
+				fixes = append(fixes, CodeSwitchFix{
+					Chinese:     seg,
+					Target:      enSeg,
+					Explanation: "已帮你把夹杂的中文转换成英文",
+				})
+			}
+		}
+	}
+
+	reply := "Got it! That sounds really interesting. Could you tell me a bit more about it?"
+	replyZh := "我听懂啦！听起来真有意思，能再多跟我聊聊吗？（提示：在设置中填入 Gemini 或 DeepSeek Key 后，AI 会结合上下文深度自由对话并逐词听音纠音）"
+	replyRomaji := ""
+	if targetLang == "ja" {
+		reply = "なるほど！すごくいいですね。もう少し詳しく教えてもらえますか？"
+		replyRomaji = "Naruhodo! Sugoku ii desu ne. Mou sukoshi kuwashiku oshiete moraemasu ka?"
+		replyZh = "原来如此！真不错呢，能再跟我详细说说吗？（填入 Gemini Key 可解锁实时全双工日语对话与波形听音纠音）"
+	}
+	if req.CoachOnly {
+		reply, replyZh, replyRomaji = "", "", ""
+	}
+
+	return TurnResponse{
+		UserHeard:            text,
+		DetectedTargetLang:   targetLang,
+		AudioAnalyzed:        false,
+		NaturalRewrite:       rewrite,
+		NaturalRewriteRomaji: romaji,
+		NaturalRewriteZh:     zhMeaning,
+		MindsetShift:         "免费体验模式已为你转换整句目标语表达；配置 Gemini Key 后，智者导师将逐句拆解中式语序惯性并给出优雅进阶版与语气微差。",
+		SageInsight:          "语言不是逐词翻译，而是用另一种节拍重新描述同一个画面。",
+		CodeSwitchFixes:      fixes,
+		PronunciationScore:   82,
+		AccuracyScore:        82,
+		FluencyScore:         82,
+		IntonationScore:      80,
+		PronunciationSummary: "免费体验模式已帮你把中英/中日混说整理为完整目标语表达，点下方「🔊 标准示范」和「0.75x 慢读」可立即跟读！在设置填入 Gemini API Key 即可解锁真正的 AI 波形听音逐词纠音。",
+		PronunciationIssues:  []PronunciationIssue{},
+		AIReply:              reply,
+		AIReplyRomaji:        replyRomaji,
+		AIReplyZh:            replyZh,
+		VocabSuggestions: []VocabSuggestion{
+			{
+				Word:        rewrite,
+				Lang:        targetLang,
+				Phonetic:    romaji,
+				Translation: zhMeaning,
+				Tip:         "对话整句表达，可收藏反复跟读",
+			},
+		},
+		EngineUsed: "free-demo",
+	}, nil
+}
+
+// EvaluateShadowing scores a dedicated single-sentence shadowing recording against the target sentence.
+func (a *Analyzer) EvaluateShadowing(ctx context.Context, req ShadowRequest, cfg config.Settings) (ShadowResponse, error) {
+	if strings.TrimSpace(req.TargetSentence) == "" {
+		return ShadowResponse{}, errors.New("缺少跟读参考句")
+	}
+	provider := a.resolveProvider(cfg)
+	hasAudio := strings.TrimSpace(req.AudioBase64) != ""
+
+	if provider == "gemini" && hasAudio {
+		model := cfg.Gemini.CoachModel
+		if model == "" {
+			model = "gemini-3.8-flash"
+		}
+		mime := req.AudioMime
+		if mime == "" {
+			mime = "audio/wav"
+		}
+		prompt := fmt.Sprintf(`You are a strict yet encouraging pronunciation coach.
+The learner is shadowing this reference sentence (%s):
+%q
+Listen carefully to the attached audio recording of the learner reading it aloud.
+Evaluate pronunciation accuracy, vowel/consonant clarity, word stress/linking (for English) or long vowels/sokuon/pitch accent (for Japanese), and natural rhythm.
+Return STRICTLY valid JSON:
+{
+  "score": 88,
+  "passed": true,
+  "heardAs": "what you heard the learner actually say",
+  "feedback": "1-2 concise encouraging Chinese sentences explaining what sounded great and what to adjust next",
+  "issues": [
+    {"word": "word", "heardAs": "how learner pronounced it", "standard": "IPA or Kana+pitch", "issueType": "元音/辅音/重音/长短音/促音/语调", "tip": "actionable Chinese mouth/tongue tip <= 40 chars"}
+  ]
+}`, req.TargetLang, req.TargetSentence)
+
+		endpoint := fmt.Sprintf(
+			"https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s",
+			url.PathEscape(model),
+			url.QueryEscape(strings.TrimSpace(cfg.Gemini.APIKey)),
+		)
+		genCfg := map[string]any{"temperature": 0.2, "responseMimeType": "application/json"}
+		lowModel := strings.ToLower(model)
+		if strings.Contains(lowModel, "gemini-4") || strings.Contains(lowModel, "gemini-3") {
+			genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": "low"}
+		}
+		payload := map[string]any{
+			"contents": []map[string]any{{
+				"role": "user",
+				"parts": []any{
+					map[string]any{"text": prompt},
+					map[string]any{"inlineData": map[string]string{"mimeType": mime, "data": stripDataURLPrefix(req.AudioBase64)}},
+				},
+			}},
+			"generationConfig": genCfg,
+		}
+		var resp struct {
+			Candidates []struct {
+				Content struct {
+					Parts []struct {
+						Text string `json:"text"`
+					} `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
+		}
+		err := a.doJSON(ctx, http.MethodPost, endpoint, map[string]string{"Content-Type": "application/json"}, payload, &resp)
+		if err != nil && strings.Contains(err.Error(), "HTTP 400") && genCfg["thinkingConfig"] != nil {
+			delete(genCfg, "thinkingConfig")
+			err = a.doJSON(ctx, http.MethodPost, endpoint, map[string]string{"Content-Type": "application/json"}, payload, &resp)
+		}
+		if err != nil {
+			return ShadowResponse{}, err
+		}
+		if len(resp.Candidates) == 0 {
+			return ShadowResponse{}, errors.New("Gemini 未返回评分结果")
+		}
+		var sb strings.Builder
+		for _, p := range resp.Candidates[0].Content.Parts {
+			sb.WriteString(p.Text)
+		}
+		var out ShadowResponse
+		if err := json.Unmarshal(extractJSONObject(sb.String()), &out); err != nil {
+			return ShadowResponse{}, err
+		}
+		out.AudioAnalyzed = true
+		out.Passed = out.Score >= 80
+		out.EngineUsed = "gemini:" + model
+		return out, nil
+	}
+
+	// Text/transcript fallback scoring when no multimodal audio key is configured
+	heard := strings.TrimSpace(req.Transcript)
+	score := simpleSimilarityScore(req.TargetSentence, heard)
+	msg := "已根据语音转写对比完成基础跟读检测。建议在「设置」填入 Gemini API Key，解锁真正的波形级听音逐词纠音！"
+	if heard == "" {
+		score = 75
+		msg = "已录下你的原声！可点击回放对比标准示范音；配置 Gemini API Key 后可让 AI 直接听音逐词打分。"
+	}
+	return ShadowResponse{
+		Score:         score,
+		Passed:        score >= 80,
+		AudioAnalyzed: false,
+		HeardAs:       heard,
+		Feedback:      msg,
+		Issues:        []PronunciationIssue{},
+		EngineUsed:    provider,
+	}, nil
+}
+
+func simpleSimilarityScore(ref, got string) int {
+	a := strings.ToLower(strings.TrimSpace(ref))
+	b := strings.ToLower(strings.TrimSpace(got))
+	if a == "" || b == "" {
+		return 75
+	}
+	if a == b {
+		return 95
+	}
+	refSet := map[rune]int{}
+	for _, r := range a {
+		if r != ' ' {
+			refSet[r]++
+		}
+	}
+	match, total := 0, 0
+	for _, r := range b {
+		if r == ' ' {
+			continue
+		}
+		total++
+		if refSet[r] > 0 {
+			refSet[r]--
+			match++
+		}
+	}
+	if total == 0 {
+		return 70
+	}
+	score := 50 + int(float64(match)/float64(max(len([]rune(a)), total))*48)
+	if score > 96 {
+		score = 96
+	}
+	if score < 55 {
+		score = 55
+	}
+	return score
+}
+
+var (
+	reYoudaoUL = regexp.MustCompile(`(?is)<ul\s+id=["']translateResult["'][^>]*>(.*?)</ul>`)
+	reYoudaoLI = regexp.MustCompile(`(?is)<li[^>]*>(.*?)</li>`)
+	reTags     = regexp.MustCompile(`<[^>]+>`)
+)
+
+func (a *Analyzer) freeTranslate(ctx context.Context, text, src, dst string) (string, string, error) {
+	// Try Google GTX first, then Youdao China-direct
+	gCtx, gCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer gCancel()
+	q := url.Values{}
+	q.Set("client", "gtx")
+	q.Set("sl", src)
+	q.Set("tl", dst)
+	q.Add("dt", "t")
+	q.Add("dt", "rm")
+	q.Set("q", text)
+	var raw []any
+	if err := a.doJSON(gCtx, http.MethodGet, "https://translate.googleapis.com/translate_a/single?"+q.Encode(), nil, nil, &raw); err == nil && len(raw) > 0 {
+		if segs, ok := raw[0].([]any); ok {
+			var tr, rm strings.Builder
+			for _, s := range segs {
+				arr, ok := s.([]any)
+				if !ok {
+					continue
+				}
+				if len(arr) > 0 {
+					if part, ok := arr[0].(string); ok {
+						tr.WriteString(part)
+					}
+				}
+				if len(arr) > 2 && rm.Len() == 0 {
+					if r, ok := arr[2].(string); ok {
+						rm.WriteString(r)
+					}
+				}
+			}
+			if strings.TrimSpace(tr.String()) != "" {
+				return strings.TrimSpace(tr.String()), strings.TrimSpace(rm.String()), nil
+			}
+		}
+	}
+
+	// Youdao China-direct fallback
+	yCtx, yCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer yCancel()
+	tp := "AUTO"
+	if dst == "ja" {
+		tp = "ZH_CN2JA"
+	} else if dst == "en" {
+		tp = "ZH_CN2EN"
+	}
+	form := url.Values{}
+	form.Set("inputtext", text)
+	form.Set("type", tp)
+	req, err := http.NewRequestWithContext(yCtx, http.MethodPost, "https://m.youdao.com/translate", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if ul := reYoudaoUL.FindSubmatch(body); len(ul) >= 2 {
+		var lines []string
+		for _, m := range reYoudaoLI.FindAllSubmatch(ul[1], -1) {
+			clean := strings.TrimSpace(html.UnescapeString(reTags.ReplaceAllString(string(m[1]), "")))
+			if clean != "" {
+				lines = append(lines, clean)
+			}
+		}
+		if len(lines) > 0 {
+			return strings.Join(lines, "\n"), "", nil
+		}
+	}
+	return "", "", errors.New("免费翻译暂不可用")
+}
+
+func stripDataURLPrefix(s string) string {
+	if idx := strings.IndexByte(s, ','); idx != -1 && strings.HasPrefix(s, "data:") {
+		return s[idx+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func hasKana(s string) bool {
+	for _, r := range s {
+		if r >= 0x3040 && r <= 0x30FF {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultLang(l string) string {
+	if l == "ja" {
+		return "ja"
+	}
+	return "en"
+}
