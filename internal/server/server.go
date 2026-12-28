@@ -4,7 +4,9 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -27,8 +29,12 @@ var uiFS embed.FS
 
 type verifiedAcousticEval struct {
 	ID            string
+	DrillID       string
+	Skill         string
 	Lang          string
 	Category      string
+	TargetText    string
+	RecordingID   string
 	Verdict       string // clear | review_suggested | insufficient_evidence
 	QualityOK     bool
 	PhonemeStatus string // not_evaluated | prosody_only
@@ -60,12 +66,16 @@ func New(cfgStore *config.Store, vocabStore *vocab.Store, reflectionStore *refle
 	}
 }
 
-func (s *Server) registerVerifiedEval(lang, category string, rep *coach.AcousticReport) string {
+func (s *Server) registerVerifiedEval(req coach.AcousticAnalyzeRequest, rep *coach.AcousticReport) string {
 	if rep == nil || !rep.Available {
 		return ""
 	}
 	id := fmt.Sprintf("eval_%d", time.Now().UnixNano())
 	rep.EvaluationID = id
+	targetText := strings.TrimSpace(req.TargetText)
+	if targetText == "" {
+		targetText = strings.TrimSpace(req.RefText)
+	}
 	s.evalMu.Lock()
 	defer s.evalMu.Unlock()
 	if len(s.verifiedEvals) > 500 {
@@ -78,8 +88,12 @@ func (s *Server) registerVerifiedEval(lang, category string, rep *coach.Acoustic
 	}
 	s.verifiedEvals[id] = verifiedAcousticEval{
 		ID:            id,
-		Lang:          lang,
-		Category:      category,
+		DrillID:       strings.TrimSpace(req.DrillID),
+		Skill:         strings.TrimSpace(req.Skill),
+		Lang:          strings.TrimSpace(req.Lang),
+		Category:      strings.TrimSpace(req.DrillCategory),
+		TargetText:    targetText,
+		RecordingID:   strings.TrimSpace(req.RecordingID),
 		Verdict:       rep.Verdict,
 		QualityOK:     rep.Quality.OK,
 		PhonemeStatus: rep.PhonemeStatus,
@@ -106,6 +120,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("/ws/live", s.liveRelay)
 	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("/api/settings/offline", s.handleSettingsOffline)
+	mux.HandleFunc("/api/settings/preferences", s.handleSettingsPreferences)
 	mux.HandleFunc("/api/scenarios", s.handleScenarios)
 	mux.HandleFunc("/api/drills", s.handleDrills)
 	mux.HandleFunc("/api/local/status", s.handleLocalStatus)
@@ -142,21 +158,43 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"liveReady":     localReady || strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != "",
 		})
 	case http.MethodPost, http.MethodPut:
-		var next config.Settings
-		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+		var rawBody map[string]any
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil || json.Unmarshal(data, &rawBody) != nil {
 			writeErr(w, http.StatusBadRequest, "设置格式错误")
 			return
 		}
+		var next config.Settings
+		if err := json.Unmarshal(data, &next); err != nil {
+			writeErr(w, http.StatusBadRequest, "设置格式错误")
+			return
+		}
+		confirmExitOffline, _ := rawBody["confirmExitOffline"].(bool)
 		if strings.TrimSpace(next.Local.BaseURL) != "" {
 			if _, err := coach.ValidateLoopbackBaseURL(next.Local.BaseURL); err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
 			}
 		}
-		saved, err := s.cfgStore.Save(next)
+		wasOffline := s.cfgStore.Get().OfflineStrict
+		saved, err := s.cfgStore.SaveGuarded(next, confirmExitOffline)
 		if err != nil {
+			if errors.Is(err, config.ErrStaleOfflineDowngrade) {
+				cur := s.cfgStore.Get()
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"ok":                    false,
+					"staleOfflineProtected": true,
+					"error":                 "另一个标签页已启用「🛡 严格纯离线模式」，旧页面配置不能静默关闭离线保护；如需退出离线请显式点击退出离线按钮",
+					"settings":              cur,
+					"liveReady":             true,
+				})
+				return
+			}
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if !wasOffline && saved.OfflineStrict && s.liveRelay != nil {
+			s.liveRelay.CloseCloudSessions("已切入严格纯离线模式，已有云端实时连接已自动关闭")
 		}
 		localReady := saved.OfflineStrict || saved.Engine == "local"
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -167,6 +205,68 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+// handleSettingsOffline atomically toggles OfflineStrict without clobbering or accepting stale preferences,
+// and actively terminates all open cloud WebSocket connections on the server when entering offline mode.
+func (s *Server) handleSettingsOffline(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		OfflineStrict      bool `json:"offlineStrict"`
+		ConfirmExitOffline bool `json:"confirmExitOffline"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "参数错误")
+		return
+	}
+	saved, err := s.cfgStore.SetOfflineStrict(req.OfflineStrict, req.ConfirmExitOffline)
+	if err != nil {
+		if errors.Is(err, config.ErrStaleOfflineDowngrade) {
+			writeErr(w, http.StatusConflict, "退出严格纯离线模式需要显式确认（confirmExitOffline=true）")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	closedCloud := 0
+	if saved.OfflineStrict && s.liveRelay != nil {
+		closedCloud = s.liveRelay.CloseCloudSessions("已切入严格纯离线模式，已有云端实时连接已自动关闭")
+	}
+	localReady := saved.OfflineStrict || saved.Engine == "local"
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"settings":            saved,
+		"closedCloudSessions": closedCloud,
+		"liveReady":           localReady || strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+	})
+}
+
+// handleSettingsPreferences updates lightweight UI learning preferences (level, targetLang, mode, etc.)
+// WITHOUT ever overwriting OfflineStrict, Engine, or API credentials across tabs!
+func (s *Server) handleSettingsPreferences(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var patch config.PreferencesPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, "偏好格式错误")
+		return
+	}
+	saved, err := s.cfgStore.UpdatePreferences(patch)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	localReady := saved.OfflineStrict || saved.Engine == "local"
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"settings":  saved,
+		"liveReady": localReady || strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+	})
 }
 
 func (s *Server) handleScenarios(w http.ResponseWriter, _ *http.Request) {
@@ -202,7 +302,7 @@ func (s *Server) handleAcousticAnalyze(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.registerVerifiedEval(req.Lang, req.DrillCategory, &rep)
+	s.registerVerifiedEval(req, &rep)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "report": rep})
 }
 
@@ -258,6 +358,8 @@ func (s *Server) handleProfileDrill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
+		DrillID        string `json:"drillId"`
+		RecordingID    string `json:"recordingId"`
 		Lang           string `json:"lang"`
 		Skill          string `json:"skill"`
 		Example        string `json:"example"`
@@ -296,8 +398,28 @@ func (s *Server) handleProfileDrill(w http.ResponseWriter, r *http.Request) {
 		s.evalMu.Lock()
 		ev, ok := s.verifiedEvals[req.EvaluationID]
 		s.evalMu.Unlock()
+		mismatch := false
+		if ok {
+			if strings.TrimSpace(ev.Lang) != "" && strings.TrimSpace(req.Lang) != "" && !strings.EqualFold(strings.TrimSpace(ev.Lang), strings.TrimSpace(req.Lang)) {
+				mismatch = true
+			}
+			if (ev.DrillID != "" || strings.TrimSpace(req.DrillID) != "") && strings.TrimSpace(ev.DrillID) != strings.TrimSpace(req.DrillID) {
+				mismatch = true
+			}
+			if ev.Skill != "" && strings.TrimSpace(req.Skill) != "" && !strings.EqualFold(strings.TrimSpace(ev.Skill), strings.TrimSpace(req.Skill)) {
+				mismatch = true
+			}
+			if ev.TargetText != "" && strings.TrimSpace(req.Example) != "" && !strings.EqualFold(strings.TrimSpace(ev.TargetText), strings.TrimSpace(req.Example)) {
+				mismatch = true
+			}
+			if (ev.RecordingID != "" || strings.TrimSpace(req.RecordingID) != "") && strings.TrimSpace(ev.RecordingID) != strings.TrimSpace(req.RecordingID) {
+				mismatch = true
+			}
+		}
 		if !ok {
 			speakingReason = "声学评测 ID 无效或已过期，未写入发音档案"
+		} else if mismatch {
+			speakingReason = "声学评测结果与当前训练项目/目标词不匹配（已拦截跨项异步误记）"
 		} else if !ev.QualityOK || ev.Verdict == "insufficient_evidence" {
 			speakingReason = "后端核验结果为证据不足，未写入发音档案"
 		} else if ev.PhonemeStatus == "not_evaluated" {
@@ -540,23 +662,22 @@ func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	// If cloud mode ran with raw audio and local Praat acoustic engine is running, enrich with L3 F0 curve!
+	// If cloud mode ran with raw audio and local Praat acoustic engine is running, enrich with L3 F0 curve visualization ONLY
+	// (NEVER pass NaturalRewrite as a fake reference sentence, and NEVER upgrade L2 multimodal phoneme perceptions to L3!)
 	if res.AudioAnalyzed && res.Acoustic == nil && strings.TrimSpace(req.AudioBase64) != "" {
 		aCtx, aCancel := context.WithTimeout(r.Context(), 8*time.Second)
 		if rep, aErr := s.analyzer.AnalyzeAcoustic(aCtx, coach.AcousticAnalyzeRequest{
 			UserAudioBase64: req.AudioBase64,
-			RefText:         res.NaturalRewrite,
+			RefText:         "",
 			Lang:            res.DetectedTargetLang,
 			Accent:          cfg.EnglishAccent,
 		}, cfg); aErr == nil && rep.Available {
 			res.Acoustic = &rep
-			res.EvidenceLevel = "L3"
-			res.EvidenceLabel = "L3 声学实测 (F0/时长) + 智者听音剖析"
 		}
 		aCancel()
 	}
 
-	// Update structured learner profile cleanly (strictly evidence-gated!)
+	// Update structured learner profile cleanly (strictly CLAIM-LEVEL evidence-gated!)
 	if s.profileStore != nil {
 		lang := res.DetectedTargetLang
 		if lang == "" {
@@ -572,10 +693,12 @@ func (s *Server) handleCoachTurn(w http.ResponseWriter, r *http.Request) {
 		for _, cs := range res.CodeSwitchFixes {
 			s.profileStore.RecordCodeSwitch(lang, cs.Chinese, cs.Target, cs.Reading, cs.Explanation)
 		}
-		// 3. Record pronunciation observations ONLY when EvidenceLevel >= L2!
-		if res.EvidenceLevel == "L2" || res.EvidenceLevel == "L3" || res.EvidenceLevel == "L4" {
-			for _, iss := range res.PronunciationIssues {
-				s.profileStore.RecordPronunciationObservation(lang, iss.IssueType, iss.Word, iss.Tip, res.EvidenceLevel, "", true)
+		// 3. Record pronunciation observations ONLY when the specific issue itself has verified audio evidence (L2+ multimodal audio or verified L3)!
+		// L0/L1 text-LLM hypotheses (including local free-conversation turns where Praat has insufficient_evidence) are STRICTLY rejected!
+		for _, iss := range res.PronunciationIssues {
+			evLvl := iss.EvidenceLevel
+			if evLvl == "L2" || evLvl == "L3" || evLvl == "L4" {
+				s.profileStore.RecordPronunciationObservation(lang, iss.IssueType, iss.Word, iss.Tip, evLvl, "", true)
 			}
 		}
 	}

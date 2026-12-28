@@ -87,12 +87,47 @@ class ServerUtilsTest(unittest.TestCase):
             "図書館。",
             "東京大学。",
             "今日は銀行で手続きをしました。",
+            # Phase 2.5.1 Kango regression controls (非常 / 一定 / 不要 are standard Japanese Kango!)
+            "非常に便利です。",
+            "一定の距離を保ってください。",
+            "不要な書類を捨てた。",
         ]
         for text in controls:
             spans = split_and_classify_utterance(text, 2.0, "ja")
             zh_spans = [sp for sp in spans if sp["lang"] in ("zh", "mixed")]
             self.assertEqual(zh_spans, [], f"Pure Japanese control falsely flagged as ZH: {text} -> {spans}")
             self.assertFalse(has_chinese_bridge(text, "ja"), f"has_chinese_bridge false positive on: {text}")
+
+    def test_reflection_1800_max_tokens_strictly_obeys_4096_total_cap_and_keeps_tail(self):
+        class WordIdentityTokenizer(FakeWordTokenizer):
+            def encode(self, text: str) -> list[str]:  # type: ignore[override]
+                return text.split()
+
+            def decode(self, ids: list[str]) -> str:  # type: ignore[override]
+                return " ".join(str(x) for x in ids)
+
+        tok = WordIdentityTokenizer()
+        sys_prompt = "You are EchoTalk Wise Language Mentor."
+        # Huge single reflection prompt with HEADER at top, old turns in middle, and RECENT_TURN + JSON_SCHEMA at end!
+        huge_prompt = (
+            "HEADER_SCENARIO "
+            + " ".join(f"old_{i}" for i in range(4500))
+            + " RECENT_TURN_LATEST STRICT_JSON_SCHEMA_END"
+        )
+        effective_max_gen = min(1800, MAX_CONTEXT_TOKENS // 2)
+        budgeted, prompt_toks = trim_messages_to_token_budget(
+            tok,
+            sys_prompt,
+            [{"role": "user", "content": huge_prompt}],
+            max_context_tokens=MAX_CONTEXT_TOKENS,
+            reserve_gen_tokens=effective_max_gen,
+        )
+        # Strict invariant: prompt + allowed generation <= 4096!
+        self.assertLessEqual(prompt_toks + effective_max_gen, MAX_CONTEXT_TOKENS)
+        kept_user = budgeted[-1]["content"]
+        self.assertIn("HEADER_SCENARIO", kept_user)
+        self.assertIn("RECENT_TURN_LATEST", kept_user)
+        self.assertIn("STRICT_JSON_SCHEMA_END", kept_user)
 
     def test_ambiguous_shared_kanji_in_ja_mode_marked_uncertain_not_scorable(self):
         spans = split_and_classify_utterance("明日", 0.5, "ja")

@@ -43,11 +43,12 @@ type CodeSwitchFix struct {
 }
 
 type PronunciationIssue struct {
-	Word      string `json:"word"`
-	HeardAs   string `json:"heardAs"`
-	Standard  string `json:"standard"` // IPA or Kana + Pitch Accent
-	IssueType string `json:"issueType"`
-	Tip       string `json:"tip"`
+	Word          string `json:"word"`
+	HeardAs       string `json:"heardAs"`
+	Standard      string `json:"standard"` // IPA or Kana + Pitch Accent
+	IssueType     string `json:"issueType"`
+	Tip           string `json:"tip"`
+	EvidenceLevel string `json:"evidenceLevel,omitempty"` // Claim-level evidence: L1 (ASR text guess) | L2 (multimodal audio) | L3 (verified acoustic)
 }
 
 type VocabSuggestion struct {
@@ -89,11 +90,14 @@ type PitchAnalysis struct {
 }
 
 type DurationAnalysis struct {
-	Verdict       string  `json:"verdict"` // clear | review_suggested | insufficient_evidence
-	DurationMs    int     `json:"durationMs"`
-	RefDurationMs int     `json:"refDurationMs,omitempty"`
-	DurationRatio float64 `json:"durationRatio,omitempty"`
-	Summary       string  `json:"summary"`
+	Verdict            string  `json:"verdict"` // clear | review_suggested | insufficient_evidence
+	DurationMs         int     `json:"durationMs"`
+	RefDurationMs      int     `json:"refDurationMs,omitempty"`
+	DurationRatio      float64 `json:"durationRatio,omitempty"`
+	InternalPauseMs    int     `json:"internalPauseMs,omitempty"`
+	RefInternalPauseMs int     `json:"refInternalPauseMs,omitempty"`
+	PauseMismatch      bool    `json:"pauseMismatch,omitempty"`
+	Summary            string  `json:"summary"`
 }
 
 type AcousticReport struct {
@@ -406,9 +410,15 @@ func finalizeEvidenceFields(out *TurnResponse, hasAudio bool) {
 		return
 	}
 	out.AudioAnalyzed = true
-	if out.Acoustic != nil && out.Acoustic.Available {
+	// Stamp claim-level evidence on multimodal audio issues (Gemini / GPT-4o-audio actually heard the waveform -> L2)
+	for i := range out.PronunciationIssues {
+		if out.PronunciationIssues[i].EvidenceLevel == "" {
+			out.PronunciationIssues[i].EvidenceLevel = "L2"
+		}
+	}
+	if out.Acoustic != nil && out.Acoustic.Available && (out.Acoustic.Verdict == "clear" || out.Acoustic.Verdict == "review_suggested") {
 		out.EvidenceLevel = "L3"
-		out.EvidenceLabel = "L3 声学测量 + 智者听音剖析"
+		out.EvidenceLabel = "L3 声学测量 + L2 多模态听音剖析"
 		out.PronunciationStatus = out.Acoustic.Verdict
 	} else {
 		out.EvidenceLevel = "L2"

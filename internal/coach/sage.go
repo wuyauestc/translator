@@ -253,7 +253,7 @@ Return STRICTLY valid JSON:
 
 	switch provider {
 	case "local":
-		engine, err = a.callLocalChatJSON(ctx, cfg.Local, "reflection", "You are EchoTalk's Wise Language Mentor. Return strictly valid JSON.", prompt, 0.35, 1800, &rec)
+		engine, err = a.callLocalChatJSON(ctx, cfg.Local, "reflection", "You are EchoTalk's Wise Language Mentor. Return strictly valid JSON.", prompt, 0.35, 1200, &rec)
 	case "gemini":
 		engine, err = a.callGeminiTextJSON(ctx, cfg, []string{cfg.Gemini.CoachModel, "gemini-3.8-flash", "gemini-3.5-flash-lite"}, prompt, 0.35, &rec)
 	case "openai":

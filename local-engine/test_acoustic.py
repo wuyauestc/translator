@@ -99,6 +99,26 @@ class TestAcousticHonesty(unittest.TestCase):
         self.assertEqual(rep["phonemeStatus"], "not_evaluated")
         self.assertIn("尚未自动判定", rep["phonemeNotice"])
 
+    def test_internal_geminate_closure_pause_missing_must_not_pass_clear(self):
+        """ADVERSARIAL GEMINATE TEST: Same total duration (1.0s) & same F0 (220Hz), but ref has 240ms internal closure gap."""
+        sr = 16000
+        # User: continuous 1.0s 220Hz tone
+        user_cont = synth_chirp_wav(220.0, 220.0, dur_sec=1.0, sr=sr)
+        # Ref: 0.38s tone + 0.24s internal silence + 0.38s tone (= 1.0s active span!)
+        t1 = np.linspace(0.0, 0.38, int(0.38 * sr), endpoint=False)
+        part = (0.45 * (0.75 * np.sin(2 * math.pi * 220.0 * t1) + 0.25 * np.sin(4 * math.pi * 220.0 * t1))).astype(np.float32)
+        gap = np.zeros(int(0.24 * sr), dtype=np.float32)
+        pad = np.zeros(int(0.08 * sr), dtype=np.float32)
+        buf = io.BytesIO()
+        sf.write(buf, np.concatenate([pad, part, gap, part, pad]), sr, subtype="PCM_16", format="WAV")
+        ref_with_gap = buf.getvalue()
+
+        rep = analyze_acoustic_pair(user_cont, ref_with_gap, lang="ja")
+        self.assertEqual(rep["verdict"], "review_suggested", f"Missing 240ms internal closure MUST NOT be clear: {rep}")
+        self.assertEqual(rep["durationAnalysis"]["verdict"], "review_suggested")
+        self.assertTrue(rep["durationAnalysis"]["pauseMismatch"])
+        self.assertGreaterEqual(rep["durationAnalysis"]["refInternalPauseMs"], 180)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

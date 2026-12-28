@@ -32,13 +32,58 @@ type clientMsg struct {
 	Mode string  `json:"mode,omitempty"`
 }
 
+type cloudSessionHandle struct {
+	client *websocket.Conn
+	send   func(any) error
+}
+
 type Relay struct {
 	cfgStore       *config.Store
 	memoryProvider func() string
+	cloudMu        sync.Mutex
+	cloudSessions  map[int64]cloudSessionHandle
+	nextSessionSeq int64
 }
 
 func NewRelay(cfgStore *config.Store, memoryProvider func() string) *Relay {
-	return &Relay{cfgStore: cfgStore, memoryProvider: memoryProvider}
+	return &Relay{
+		cfgStore:       cfgStore,
+		memoryProvider: memoryProvider,
+		cloudSessions:  make(map[int64]cloudSessionHandle),
+	}
+}
+
+func (r *Relay) registerCloudSession(c *websocket.Conn, send func(any) error) int64 {
+	r.cloudMu.Lock()
+	defer r.cloudMu.Unlock()
+	r.nextSessionSeq++
+	id := r.nextSessionSeq
+	r.cloudSessions[id] = cloudSessionHandle{client: c, send: send}
+	return id
+}
+
+func (r *Relay) unregisterCloudSession(id int64) {
+	r.cloudMu.Lock()
+	defer r.cloudMu.Unlock()
+	delete(r.cloudSessions, id)
+}
+
+// CloseCloudSessions immediately terminates all active cloud WebSocket sessions across all browser tabs
+// whenever OfflineStrict is activated!
+func (r *Relay) CloseCloudSessions(reason string) int {
+	r.cloudMu.Lock()
+	handles := make([]cloudSessionHandle, 0, len(r.cloudSessions))
+	for id, h := range r.cloudSessions {
+		handles = append(handles, h)
+		delete(r.cloudSessions, id)
+	}
+	r.cloudMu.Unlock()
+
+	for _, h := range handles {
+		_ = h.send(map[string]any{"type": "closed", "reason": reason})
+		_ = h.client.Close()
+	}
+	return len(handles)
 }
 
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -106,6 +151,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			_ = sendToClient(map[string]any{"type": "error", "error": "请先在「设置」填入 Gemini API Key 才能开启 Gemini Live 实时语音对话"})
 			return
 		}
+		sid := r.registerCloudSession(clientConn, sendToClient)
+		defer r.unregisterCloudSession(sid)
 		r.runGeminiLive(clientConn, sendToClient, dialer, cfg.Gemini, sysPrompt)
 
 	case "openai":
@@ -113,6 +160,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			_ = sendToClient(map[string]any{"type": "error", "error": "请先在「设置」填入 OpenAI API Key 才能开启 OpenAI Realtime 实时语音对话"})
 			return
 		}
+		sid := r.registerCloudSession(clientConn, sendToClient)
+		defer r.unregisterCloudSession(sid)
 		r.runOpenAIRealtime(clientConn, sendToClient, dialer, cfg.OpenAI, sysPrompt)
 
 	default:

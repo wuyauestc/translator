@@ -38,6 +38,7 @@ type LocalConfig struct {
 }
 
 type Settings struct {
+	Revision           int64          `json:"revision"`           // monotonic version preventing stale tabs from clobbering privacy policy
 	Engine             string         `json:"engine"`             // auto | gemini | openai | deepseek | local | free
 	OfflineStrict      bool           `json:"offlineStrict"`      // hard-blocks ALL external network requests & cloud fallbacks!
 	Mode               string         `json:"mode"`               // live | turn
@@ -60,6 +61,7 @@ type Settings struct {
 
 func DefaultSettings() Settings {
 	return Settings{
+		Revision:        1,
 		Engine:          "auto",
 		Mode:            "turn",
 		TargetLang:         "en",
@@ -131,6 +133,12 @@ func NewStore(dataDir string) (*Store, error) {
 
 func fillDefaults(cfg *Settings) {
 	d := DefaultSettings()
+	if cfg.Revision <= 0 {
+		cfg.Revision = 1
+	}
+	if cfg.OfflineStrict {
+		cfg.Engine = "local"
+	}
 	if cfg.Engine == "" {
 		cfg.Engine = d.Engine
 	}
@@ -219,9 +227,23 @@ func (s *Store) Get() Settings {
 	return s.settings
 }
 
-func (s *Store) Save(next Settings) (Settings, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+type PreferencesPatch struct {
+	Mode               *string  `json:"mode,omitempty"`
+	TargetLang         *string  `json:"targetLang,omitempty"`
+	Level              *string  `json:"level,omitempty"`
+	FeedbackStyle      *string  `json:"feedbackStyle,omitempty"`
+	EnableMentorMemory *bool    `json:"enableMentorMemory,omitempty"`
+	ScenarioID         *string  `json:"scenarioId,omitempty"`
+	AutoPlayReply      *bool    `json:"autoPlayReply,omitempty"`
+	ShowTranslation    *bool    `json:"showTranslation,omitempty"`
+	ShowReading        *bool    `json:"showReading,omitempty"`
+	EnglishAccent      *string  `json:"englishAccent,omitempty"`
+	SpeechRate         *float64 `json:"speechRate,omitempty"`
+}
+
+var ErrStaleOfflineDowngrade = os.ErrPermission
+
+func (s *Store) persistLocked(next Settings) (Settings, error) {
 	fillDefaults(&next)
 	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
@@ -237,6 +259,87 @@ func (s *Store) Save(next Settings) (Settings, error) {
 	}
 	s.settings = next
 	return s.settings, nil
+}
+
+func (s *Store) Save(next Settings) (Settings, error) {
+	return s.SaveGuarded(next, true)
+}
+
+// SaveGuarded prevents a stale browser tab from silently disabling an already-enabled OfflineStrict policy.
+func (s *Store) SaveGuarded(next Settings, confirmExitOffline bool) (Settings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settings.OfflineStrict && !next.OfflineStrict {
+		staleRevision := next.Revision > 0 && next.Revision < s.settings.Revision
+		if !confirmExitOffline || staleRevision {
+			return s.settings, ErrStaleOfflineDowngrade
+		}
+	}
+	if next.OfflineStrict {
+		next.Engine = "local"
+	}
+	next.Revision = s.settings.Revision + 1
+	return s.persistLocked(next)
+}
+
+// SetOfflineStrict updates ONLY the privacy/offline mode atomically.
+func (s *Store) SetOfflineStrict(enable bool, confirmExit bool) (Settings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settings.OfflineStrict && !enable && !confirmExit {
+		return s.settings, ErrStaleOfflineDowngrade
+	}
+	next := s.settings
+	next.OfflineStrict = enable
+	if enable {
+		next.Engine = "local"
+	} else if next.Engine == "local" {
+		next.Engine = "auto"
+	}
+	next.Revision = s.settings.Revision + 1
+	return s.persistLocked(next)
+}
+
+// UpdatePreferences modifies non-privacy learning preferences WITHOUT ever touching OfflineStrict, Engine, or API keys!
+func (s *Store) UpdatePreferences(p PreferencesPatch) (Settings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.settings
+	if p.Mode != nil && *p.Mode != "" {
+		next.Mode = *p.Mode
+	}
+	if p.TargetLang != nil && *p.TargetLang != "" {
+		next.TargetLang = *p.TargetLang
+	}
+	if p.Level != nil && *p.Level != "" {
+		next.Level = *p.Level
+	}
+	if p.FeedbackStyle != nil && *p.FeedbackStyle != "" {
+		next.FeedbackStyle = *p.FeedbackStyle
+	}
+	if p.EnableMentorMemory != nil {
+		next.EnableMentorMemory = *p.EnableMentorMemory
+	}
+	if p.ScenarioID != nil && *p.ScenarioID != "" {
+		next.ScenarioID = *p.ScenarioID
+	}
+	if p.AutoPlayReply != nil {
+		next.AutoPlayReply = *p.AutoPlayReply
+	}
+	if p.ShowTranslation != nil {
+		next.ShowTranslation = *p.ShowTranslation
+	}
+	if p.ShowReading != nil {
+		next.ShowReading = *p.ShowReading
+	}
+	if p.EnglishAccent != nil && *p.EnglishAccent != "" {
+		next.EnglishAccent = *p.EnglishAccent
+	}
+	if p.SpeechRate != nil && *p.SpeechRate > 0 {
+		next.SpeechRate = *p.SpeechRate
+	}
+	next.Revision = s.settings.Revision + 1
+	return s.persistLocked(next)
 }
 
 func (s *Store) DataDir() string {

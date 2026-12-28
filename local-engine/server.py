@@ -97,16 +97,28 @@ def count_prompt_tokens(tokenizer, messages: list[dict[str, str]], enable_thinki
 
 
 def _truncate_text_to_tokens(tokenizer, text: str, max_tokens: int) -> str:
+    """
+    Head + Tail smart truncation: preserves the task/persona header (top 25%) AND the
+    most recent turns + trailing JSON schema instructions (bottom 75%), omitting the oldest middle!
+    """
     if max_tokens <= 8:
         return ""
     ids = tokenizer.encode(text)
     if len(ids) <= max_tokens:
         return text
-    trimmed = ids[:max_tokens]
+    sep = "\n...[earlier context omitted to fit 4096-token budget]...\n"
+    sep_ids = tokenizer.encode(sep)
+    avail = max(8, max_tokens - len(sep_ids))
+    head_len = max(4, int(avail * 0.25))
+    tail_len = max(4, avail - head_len)
     if hasattr(tokenizer, "decode"):
-        return tokenizer.decode(trimmed)
-    ratio = max_tokens / max(1, len(ids))
-    return text[: max(1, int(len(text) * ratio))]
+        combined = list(ids[:head_len]) + list(sep_ids) + list(ids[-tail_len:])
+        return tokenizer.decode(combined[:max_tokens])
+    ratio = avail / max(1, len(ids))
+    keep_chars = max(16, int(len(text) * ratio))
+    h_chars = max(4, int(keep_chars * 0.25))
+    t_chars = max(4, keep_chars - h_chars)
+    return text[:h_chars] + sep + text[-t_chars:]
 
 
 def trim_messages_to_token_budget(
@@ -283,6 +295,8 @@ class ModelHub:
         with self.gpu_lock:
             self.state = task
             model, tokenizer = self.ensure_llm(model_name)
+            # Strict invariant: prompt_tokens + effective_max_tokens <= MAX_CONTEXT_TOKENS (4096) for EVERY task!
+            effective_max_tokens = min(max(64, int(max_tokens)), MAX_CONTEXT_TOKENS // 2)
             sys_prompt = messages[0]["content"] if messages and messages[0].get("role") == "system" else ""
             hist = messages[1:] if messages and messages[0].get("role") == "system" else messages
             budgeted, prompt_tokens = trim_messages_to_token_budget(
@@ -290,12 +304,12 @@ class ModelHub:
                 sys_prompt,
                 hist,
                 max_context_tokens=MAX_CONTEXT_TOKENS,
-                reserve_gen_tokens=min(max(256, max_tokens), 1400),
+                reserve_gen_tokens=effective_max_tokens,
                 enable_thinking=False,
             )
             prompt = self.format_prompt(tokenizer, budgeted, enable_thinking=False)
             sampler = make_sampler(temp=max(0.0, float(temperature)))
-            raw = generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, sampler=sampler, verbose=False)
+            raw = generate(model, tokenizer, prompt=prompt, max_tokens=effective_max_tokens, sampler=sampler, verbose=False)
             _clear_mlx_cache()
             if task == "reflection":
                 gc.collect()
@@ -365,9 +379,9 @@ RE_LATIN = re.compile(r"[A-Za-z]")
 RE_ABBREV = re.compile(r"(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|e\.g|i\.e|U\.S|U\.K)\.$", re.IGNORECASE)
 
 # General Simplified-Chinese-exclusive characters (strictly NOT Japanese Jōyō/Shinjitai!)
-# Verified to avoid false positives on standard Japanese Kanji (excludes 没/会/机/里/号/体/声/画/学/退/税/宝/充).
+# Every single glyph below has a distinct Japanese Shinjitai/Traditional counterpart (excludes shared Jōyō glyphs like 定/值/响/没/会/机/里/号/体/声/画/学/退/税/宝/充).
 SC_ONLY_CHARS = set(
-    "这个们说话么为办还给让对时进过种样电车书买卖东银续怎吗呢吧错钱饭馆图帮贵热边远长听见问题习练试语汉觉认识请谢欢爱开关门间厅铁站飞场网络脑码钟块张两谁哪儿头脸气岁历节庆乐难简单复杂经验报纸笔视频响导师业务专现实际总结构计划备记录测评价值标确应该选择决定变换转发达运动产资费购订"
+    "这个们说话么为办还给让对时进过种样电车书买卖东银续怎吗呢吧错钱饭馆图帮贵热边远长听见问题习练试语汉觉认识请谢欢爱开关门间厅铁站飞场网络脑码钟块张两谁哪儿头脸气岁历节庆乐难简单复杂经验报纸笔视频导师业务专现实际总结构计划备记录测评价标确应该选择决变换转发达运动产资费购订"
 )
 
 # Japanese Shinjitai / Traditional Kanji glyphs that do NOT appear in Simplified Chinese
@@ -375,13 +389,13 @@ JA_DISTINCT_KANJI = set(
     "図駅広転読売黒払歩戻辺経験薬楽雑銭満両遅帰桜応価仏営栄仮抜拡対観関気県権検語説話銀続電車書買東館時間開見長実発運動変総結記録評確決選択"
 )
 
-# General Mandarin Chinese grammatical/colloquial patterns (NOT Japanese syntax; zero test-noun hardcoding!)
+# General Mandarin Chinese grammatical/colloquial patterns that DO NOT occur in Japanese Kango!
+# (Excludes shared Sino-Japanese Kango like 非常/一定/不要/特別/比較 so pure Japanese has 0% false positives.)
 RE_ZH_GRAMMAR = re.compile(
     r"(?:那个|这个|怎么|什么|为什么|哪个|哪里|哪儿|"
     r"我要|我想|我是|我在|我有|我去|我来|我们|你们|他们|她们|"
-    r"没有|不是|不会|不能|不要|不想|不知道|可以|就是|还是|或者|"
-    r"因为|所以|但是|可是|虽然|如果|其实|而且|然后|"
-    r"一下|一点|一起|一定|非常|特别|比较|应该|已经|正在|刚才|马上|总是|经常|从来|"
+    r"没有|不是|不会|不能|不想|不知道|就是|还是|或者|"
+    r"但是|可是|而且|然后|一下|一点|一起|刚才|"
     r"真的|很[\u4E00-\u9FFF]|太[\u4E00-\u9FFF]{1,3}了|不[\u4E00-\u9FFF]了|"
     r"[\u4E00-\u9FFF]+(?:吗|呢|吧|啊|呀)$)"
 )
@@ -391,6 +405,13 @@ RE_ZH_DE = re.compile(r"(?:我|你|他|她|真|好|很|太|大|小|新|旧)的|�
 
 def strip_think_tags(text: str) -> str:
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    if "<think>" in cleaned:
+        # Handle rare unclosed <think> tag before JSON object
+        brace = cleaned.find("{")
+        if brace != -1:
+            cleaned = cleaned[brace:].strip()
+        else:
+            cleaned = cleaned.split("<think>", 1)[0].strip()
     return cleaned
 
 
@@ -738,6 +759,8 @@ async def ws_local_live(ws: WebSocket):
     audio_buf = bytearray()
     active_task: asyncio.Task | None = None
     active_cancel = threading.Event()
+    active_turn_id = ""
+    turn_seq = 0
     send_lock = asyncio.Lock()
 
     async def send_json(payload: dict[str, Any]) -> None:
@@ -745,13 +768,18 @@ async def ws_local_live(ws: WebSocket):
             await ws.send_json(payload)
 
     async def cancel_active_turn(notify: bool = True) -> None:
-        nonlocal active_task, active_cancel
+        nonlocal active_task, active_cancel, active_turn_id
         if active_task and not active_task.done():
             t_int = time.perf_counter()
+            cancelled_id = active_turn_id
             active_cancel.set()
             if notify:
-                # Immediately notify client so speaker audio stops in < 10ms (never blocked on GPU release!)
-                await send_json({"type": "interrupted", "cancelAckMs": round((time.perf_counter() - t_int) * 1000, 1)})
+                # Immediately notify client with cancelled turnId so queued & in-flight old packets are dropped!
+                await send_json({
+                    "type": "interrupted",
+                    "interruptedTurnId": cancelled_id,
+                    "cancelAckMs": round((time.perf_counter() - t_int) * 1000, 1),
+                })
             try:
                 await asyncio.wait_for(active_task, timeout=0.35)
             except Exception:
@@ -759,6 +787,7 @@ async def ws_local_live(ws: WebSocket):
         active_cancel = threading.Event()
 
     async def run_spoken_reply(
+        turn_id: str,
         user_text: str,
         cancel_ev: threading.Event,
         t1_srv: float,
@@ -828,6 +857,7 @@ async def ws_local_live(ws: WebSocket):
                 chunk_bytes = pcm[off: off + slice_len].tobytes()
                 await send_json({
                     "type": "audio_delta",
+                    "turnId": turn_id,
                     "data": base64.b64encode(chunk_bytes).decode("ascii"),
                     "sampleRate": sr,
                     "ttsBackend": backend,
@@ -843,7 +873,7 @@ async def ws_local_live(ws: WebSocket):
             if t3_first_tok is None:
                 t3_first_tok = time.perf_counter()
             full_reply.append(tok)
-            await send_json({"type": "ai_transcript", "text": tok, "delta": True})
+            await send_json({"type": "ai_transcript", "turnId": turn_id, "text": tok, "delta": True})
             for clause in splitter.push(tok):
                 await speak_clause(clause)
                 if cancel_ev.is_set():
@@ -860,6 +890,7 @@ async def ws_local_live(ws: WebSocket):
             t_done = time.perf_counter()
             metrics = {
                 "type": "metrics",
+                "turnId": turn_id,
                 "mode": mode_name,
                 "promptTokens": stream_meta.get("promptTokens", 0),
                 "maxContextTokens": MAX_CONTEXT_TOKENS,
@@ -875,7 +906,7 @@ async def ws_local_live(ws: WebSocket):
                 "memoryMb": _memory_snapshot(),
             }
             await send_json(metrics)
-            await send_json({"type": "turn_complete"})
+            await send_json({"type": "turn_complete", "turnId": turn_id})
 
     try:
         while True:
@@ -928,9 +959,11 @@ async def ws_local_live(ws: WebSocket):
                 if not heard:
                     continue
                 await send_json({"type": "user_transcript", "text": heard, "delta": False})
+                turn_seq += 1
+                active_turn_id = f"lt_{turn_seq}"
                 active_cancel = threading.Event()
                 active_task = asyncio.create_task(
-                    run_spoken_reply(heard, active_cancel, t1_srv, t2_srv, client_t0, client_t1, mode_name)
+                    run_spoken_reply(active_turn_id, heard, active_cancel, t1_srv, t2_srv, client_t0, client_t1, mode_name)
                 )
 
             elif mtype == "text":
@@ -939,9 +972,11 @@ async def ws_local_live(ws: WebSocket):
                     continue
                 t_now = time.perf_counter()
                 await cancel_active_turn(notify=False)
+                turn_seq += 1
+                active_turn_id = f"lt_{turn_seq}"
                 active_cancel = threading.Event()
                 active_task = asyncio.create_task(
-                    run_spoken_reply(txt, active_cancel, t_now, t_now, msg.get("t0Ms"), msg.get("t1Ms"), "text")
+                    run_spoken_reply(active_turn_id, txt, active_cancel, t_now, t_now, msg.get("t0Ms"), msg.get("t1Ms"), "text")
                 )
 
     except WebSocketDisconnect:

@@ -87,7 +87,7 @@ window.EchoAudio = (function () {
     pushBase64PCM(b64, sampleRate = 24000) {
       this._ensureCtx(sampleRate);
       const int16 = base64ToInt16Array(b64);
-      if (int16.length === 0) return;
+      if (int16.length === 0) return { scheduled: false, outputDelayMs: 0 };
       const float32 = new Float32Array(int16.length);
       for (let i = 0; i < int16.length; i++) {
         float32[i] = int16[i] / 32768;
@@ -103,8 +103,13 @@ window.EchoAudio = (function () {
       if (this.nextTime < now + 0.02) {
         this.nextTime = now + 0.04;
       }
-      src.start(this.nextTime);
+      const scheduledCtxTime = this.nextTime;
+      src.start(scheduledCtxTime);
       this.nextTime += audioBuf.duration;
+
+      const queueWaitSec = Math.max(0, scheduledCtxTime - now);
+      const hwLatencySec = (Number(this.ctx.baseLatency) || 0) + (Number(this.ctx.outputLatency) || 0);
+      const outputDelayMs = Number(((queueWaitSec + hwLatencySec) * 1000).toFixed(1));
 
       const wasEmpty = this.sources.size === 0;
       this.sources.add(src);
@@ -113,6 +118,11 @@ window.EchoAudio = (function () {
         this.sources.delete(src);
         if (this.sources.size === 0) this.onPlayingChange(false);
       };
+      return { scheduled: true, outputDelayMs, activeSources: this.sources.size };
+    }
+
+    activeSourceCount() {
+      return this.sources.size;
     }
 
     interrupt() {

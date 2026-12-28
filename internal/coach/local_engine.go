@@ -34,6 +34,10 @@ type AcousticAnalyzeRequest struct {
 	RefText         string `json:"refText"`
 	Lang            string `json:"lang"`
 	Accent          string `json:"accent"`
+	DrillID         string `json:"drillId,omitempty"`
+	Skill           string `json:"skill,omitempty"`
+	TargetText      string `json:"targetText,omitempty"`
+	RecordingID     string `json:"recordingId,omitempty"`
 	DrillCategory   string `json:"drillCategory,omitempty"`
 }
 
@@ -173,6 +177,18 @@ func (a *Analyzer) callLocalChatJSON(ctx context.Context, lCfg config.LocalConfi
 		return "", errors.New(resp.Error)
 	}
 	if err := json.Unmarshal(extractJSONObject(resp.Text), out); err != nil {
+		// Retry once deterministically (temp=0.0) if 4B quantized model emitted truncated/malformed JSON
+		payload["temperature"] = 0.0
+		payload["systemPrompt"] = sysMsg + " Output ONLY a single compact valid JSON object starting with { and ending with }. No prose."
+		if err2 := a.doLocalJSON(ctx, http.MethodPost, base+"/chat/json", payload, 90*time.Second, &resp); err2 == nil && resp.OK {
+			if err3 := json.Unmarshal(extractJSONObject(resp.Text), out); err3 == nil {
+				m := resp.Model
+				if m == "" {
+					m = lCfg.LLMModel
+				}
+				return "local:" + m, nil
+			}
+		}
 		return "", fmt.Errorf("本地模型 JSON 解析失败: %w", err)
 	}
 	m := resp.Model
@@ -297,16 +313,31 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 	}
 	out.EngineUsed = engine
 	out.Acoustic = acoustic
-	// Honest scoring: local text+Praat pipeline provides L3 acoustic evidence without fabricated arbitrary % scores
+	// Claim-level evidence binding (Phase 2.5.1 P0-3):
+	// Local Qwen3 is a TEXT-ONLY LLM — it NEVER heard raw phoneme formants!
+	// Any PronunciationIssues it proposes are at most L1 ASR-transcript hypotheses and MUST NEVER be recorded as L2/L3 weaknesses!
+	for i := range out.PronunciationIssues {
+		out.PronunciationIssues[i].EvidenceLevel = "L1"
+	}
+
+	// Honest scoring: local text+Praat pipeline never fabricates arbitrary % scores
 	out.PronunciationScore = 0
 	out.AccuracyScore = 0
 	out.FluencyScore = 0
 	out.IntonationScore = 0
 	if acoustic != nil && acoustic.Available {
 		out.AudioAnalyzed = true
-		out.EvidenceLevel = "L3"
-		out.EvidenceLabel = "L3 本地声学测量 (Praat F0/时长) + 智者剖析"
-		out.PronunciationStatus = acoustic.Verdict
+		if acoustic.Verdict == "clear" || acoustic.Verdict == "review_suggested" {
+			out.EvidenceLevel = "L3"
+			out.EvidenceLabel = "L3 本地声学对照测量 (Praat F0/时长)"
+			out.PronunciationStatus = acoustic.Verdict
+		} else {
+			// Free conversation has no reference audio (verdict == insufficient_evidence):
+			// F0/duration curve is L3 telemetry visualization, while turn diagnosis is L1 (NEVER L3 pronunciation verdict!)
+			out.EvidenceLevel = "L1"
+			out.EvidenceLabel = "L1 本地转写剖析 + F0 声学可视化（无示范对齐，不记发音弱项）"
+			out.PronunciationStatus = "insufficient_evidence"
+		}
 		if strings.TrimSpace(out.PronunciationSummary) == "" && len(acoustic.Observations) > 0 {
 			out.PronunciationSummary = strings.Join(acoustic.Observations, "；")
 		}

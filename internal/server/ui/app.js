@@ -12,20 +12,55 @@
   let drillQuizId = '';
   let drillMic = new MicCapture();
   let drillRecording = false;
-  // Phase 2.5: NEVER default speaking to boolean false! Explicit 4-state evidence tracking + server evaluationId
-  let drillSpeakingState = { status: 'not_attempted', evalId: '', phonemeStatus: '', drillCategory: '' };
+  let drillContextSeq = 0; // monotonic sequence invalidating in-flight acoustic responses on drill/word switch
+  // Phase 2.5.1: Explicit 4-state evidence tracking + bound drillId / targetText / recordingId / server evaluationId
+  let drillSpeakingState = { status: 'not_attempted', evalId: '', recordingId: '', drillId: '', skill: '', targetText: '', phonemeStatus: '', drillCategory: '' };
   let history = []; // { id, role, text, reading, romaji, zh, rubySegments, audioUrl, coachData, lang }
   let vocabList = [];
   let reflectionList = [];
   const wordLookupCache = new Map();
 
-  // T0..T6 live latency telemetry (exposed for reproducible automated verification)
+  // T0..T7 live latency & barge-in telemetry (exposed for reproducible automated verification)
   window.__echoLiveMetrics = window.__echoLiveMetrics || [];
+  window.__echoBargeInEvents = window.__echoBargeInEvents || [];
   let liveT0Ms = 0;
   let liveT1Ms = 0;
-  let liveT6Ms = 0;
+  let liveT6Ms = 0; // first WebSocket audio_delta arrival
+  let liveT7Ms = 0; // estimated actual WebAudio speaker output start (T6 + buffer + baseLatency/outputLatency)
   let liveCurrentTurnMode = 'ptt';
   let liveAwaitingFirstAudio = false;
+  let liveActiveTurnId = '';
+  const liveCancelledTurnIds = new Set();
+
+  // Multi-tab settings & OfflineStrict synchronization channel
+  const settingsSyncChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('echotalk_settings_sync') : null;
+  function broadcastSettingsSync(nextSettings, nextLiveReady) {
+    const payload = { settings: nextSettings, liveReady: Boolean(nextLiveReady), ts: Date.now() };
+    try { settingsSyncChannel?.postMessage(payload); } catch (_) {}
+    try { localStorage.setItem('echotalk_settings_sync_evt', JSON.stringify(payload)); } catch (_) {}
+  }
+
+  function applyRemoteSettingsSync(payload) {
+    if (!payload || !payload.settings) return;
+    if (settings && payload.settings.revision && settings.revision && payload.settings.revision < settings.revision) return;
+    const becameOffline = !isOfflineStrictActive() && Boolean(payload.settings.offlineStrict || payload.settings.engine === 'local');
+    liveReady = Boolean(payload.liveReady);
+    populateSettings(payload.settings);
+    renderScenarios();
+    updateModeBanner();
+    if (becameOffline) {
+      teardownActiveCloudOrBrowserAudio();
+      toast('🛡 另一个标签页已开启严格纯离线模式，本页已同步离线保护并断开云端连接');
+    }
+  }
+  if (settingsSyncChannel) {
+    settingsSyncChannel.onmessage = (ev) => applyRemoteSettingsSync(ev.data);
+  }
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === 'echotalk_settings_sync_evt' && ev.newValue) {
+      try { applyRemoteSettingsSync(JSON.parse(ev.newValue)); } catch (_) {}
+    }
+  });
 
   function isOfflineStrictActive() {
     return Boolean(settings?.offlineStrict || settings?.engine === 'local');
@@ -118,6 +153,7 @@
     livePttHeld = held;
     if (held) {
       livePlayer.unlock(24000);
+      if (liveActiveTurnId) liveCancelledTurnIds.add(liveActiveTurnId);
       livePlayer.interrupt();
       if (liveWS && liveWS.readyState === WebSocket.OPEN) {
         liveWS.send(JSON.stringify({ type: 'interrupt' }));
@@ -173,7 +209,12 @@
       ...opts
     });
     const data = await res.json();
-    if (!data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!data.ok) {
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
     return data;
   }
 
@@ -222,7 +263,7 @@
         settings.scenarioId = btn.dataset.id;
         renderScenarios();
         resetConversation();
-        saveSettings(true);
+        savePreferences({ scenarioId: btn.dataset.id });
       });
     });
   }
@@ -751,7 +792,8 @@
                   <span class="issue-word">${esc(it.word)}</span>
                   ${it.standard ? `<span class="issue-ipa"> ${esc(it.standard)}</span>` : ''}
                 </div>
-                <div style="display:flex;gap:4px;">
+                <div style="display:flex;gap:4px;align-items:center;">
+                  ${it.evidenceLevel ? `<span class="evidence-pill ${it.evidenceLevel === 'L2' || it.evidenceLevel === 'L3' ? 'l2' : 'l0'}">${it.evidenceLevel === 'L1' ? 'L1 转写猜测·不记弱项' : esc(it.evidenceLevel)}</span>` : ''}
                   ${it.issueType ? `<span class="badge-tag">${esc(it.issueType)}</span>` : ''}
                   <button class="tiny-btn issue-speak" data-text="${esc(it.word)}" data-lang="${lang}">🔊 示范</button>
                 </div>
@@ -1174,8 +1216,15 @@
                       liveTurnUserFinalized = false;
                     }
                     if (liveAiSpeaking) {
+                      const tInt = performance.now();
+                      if (liveActiveTurnId) liveCancelledTurnIds.add(liveActiveTurnId);
                       livePlayer.interrupt();
                       ws.send(JSON.stringify({ type: 'interrupt' }));
+                      window.__echoBargeInEvents.push({
+                        ts: tInt,
+                        localStopMs: Number((performance.now() - tInt).toFixed(2)),
+                        remainingSources: livePlayer.activeSourceCount()
+                      });
                     }
                     if (livePreRoll.length > 1) {
                       for (let i = 0; i < livePreRoll.length - 1; i++) {
@@ -1196,6 +1245,7 @@
                   } else {
                     liveT1Ms = performance.now();
                     liveT6Ms = 0;
+                    liveT7Ms = 0;
                     liveCurrentTurnMode = pttRequired ? 'ptt' : 'handsfree';
                     liveAwaitingFirstAudio = true;
                     ws.send(JSON.stringify({
@@ -1272,24 +1322,43 @@
           stopLiveSession();
         }
       } else if (msg.type === 'audio_delta') {
-        if (liveAwaitingFirstAudio) {
+        if (msg.turnId && liveCancelledTurnIds.has(msg.turnId)) return;
+        if (msg.turnId) liveActiveTurnId = msg.turnId;
+        const firstPacket = liveAwaitingFirstAudio;
+        if (firstPacket) {
           liveT6Ms = performance.now();
           liveAwaitingFirstAudio = false;
         }
-        livePlayer.pushBase64PCM(msg.data, msg.sampleRate || 24000);
+        const playMeta = livePlayer.pushBase64PCM(msg.data, msg.sampleRate || 24000);
+        if (firstPacket) {
+          liveT7Ms = Number((liveT6Ms + (playMeta?.outputDelayMs || 0)).toFixed(1));
+        }
       } else if (msg.type === 'metrics') {
+        if (msg.turnId && liveCancelledTurnIds.has(msg.turnId)) return;
         const entry = {
           ...msg,
           t0Ms: liveT0Ms,
           t1Ms: liveT1Ms,
           t6Ms: liveT6Ms,
+          t7Ms: liveT7Ms,
           vadHoldMs: liveT1Ms && liveT0Ms ? Number((liveT1Ms - liveT0Ms).toFixed(1)) : 0,
           t6MinusT1Ms: liveT6Ms && liveT1Ms ? Number((liveT6Ms - liveT1Ms).toFixed(1)) : 0,
-          t6MinusT0Ms: liveT6Ms && liveT0Ms ? Number((liveT6Ms - liveT0Ms).toFixed(1)) : 0
+          t6MinusT0Ms: liveT6Ms && liveT0Ms ? Number((liveT6Ms - liveT0Ms).toFixed(1)) : 0,
+          t7MinusT1Ms: liveT7Ms && liveT1Ms ? Number((liveT7Ms - liveT1Ms).toFixed(1)) : 0,
+          t7MinusT0Ms: liveT7Ms && liveT0Ms ? Number((liveT7Ms - liveT0Ms).toFixed(1)) : 0
         };
         window.__echoLiveMetrics.push(entry);
       } else if (msg.type === 'interrupted') {
+        const tInt = performance.now();
+        if (msg.interruptedTurnId) liveCancelledTurnIds.add(msg.interruptedTurnId);
+        else if (liveActiveTurnId) liveCancelledTurnIds.add(liveActiveTurnId);
         livePlayer.interrupt();
+        window.__echoBargeInEvents.push({
+          ts: tInt,
+          serverCancelAckMs: msg.cancelAckMs ?? null,
+          localStopMs: Number((performance.now() - tInt).toFixed(2)),
+          remainingSources: livePlayer.activeSourceCount()
+        });
       } else if (msg.type === 'user_transcript') {
         liveUserTextAcc = msg.delta ? (liveUserTextAcc + msg.text) : msg.text;
         const clean = liveUserTextAcc.trim();
@@ -1311,6 +1380,8 @@
         $('live-interim').hidden = false;
         $('live-interim').textContent = `你：${clean}`;
       } else if (msg.type === 'ai_transcript') {
+        if (msg.turnId && liveCancelledTurnIds.has(msg.turnId)) return;
+        if (msg.turnId) liveActiveTurnId = msg.turnId;
         // Keep liveUserBubbleEl intact so any trailing inputTranscription fragments still merge into the user bubble BEFORE this AI reply!
         liveTurnHasAiReply = true;
         $('live-interim').hidden = true;
@@ -1717,6 +1788,7 @@
   function collectSettings() {
     return {
       ...settings,
+      revision: settings?.revision || 1,
       engine: $('set-engine').value,
       offlineStrict: $('set-offline-strict') ? $('set-offline-strict').checked : Boolean(settings?.offlineStrict),
       mode,
@@ -1756,18 +1828,55 @@
     };
   }
 
-  async function saveSettings(silent = false) {
-    const prevOffline = isOfflineStrictActive();
-    const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(collectSettings()) });
-    settings = res.settings;
-    syncOfflineAudioGuard();
-    // Phase 2.5 Anti-Leakage: switching into OfflineStrict IMMEDIATELY kills active cloud WS & browser STT!
-    if (!prevOffline && isOfflineStrictActive()) {
-      teardownActiveCloudOrBrowserAudio();
+  async function savePreferences(patch) {
+    try {
+      const res = await api('/api/settings/preferences', {
+        method: 'PATCH',
+        body: JSON.stringify(patch)
+      });
+      const becameOffline = !isOfflineStrictActive() && Boolean(res.settings?.offlineStrict || res.settings?.engine === 'local');
+      settings = res.settings;
+      liveReady = Boolean(res.liveReady);
+      syncOfflineAudioGuard();
+      if ($('set-offline-strict')) $('set-offline-strict').checked = Boolean(settings.offlineStrict);
+      if ($('set-engine')) $('set-engine').value = settings.engine || 'auto';
+      if (becameOffline) teardownActiveCloudOrBrowserAudio();
+      updateModeBanner();
+      broadcastSettingsSync(settings, liveReady);
+    } catch (err) {
+      toast(err.message);
     }
-    liveReady = Boolean(res.liveReady);
-    updateModeBanner();
-    if (!silent) toast('设置已保存');
+  }
+
+  async function saveSettings(silent = false, explicitConfirmExitOffline = false) {
+    const prevOffline = isOfflineStrictActive();
+    const payload = collectSettings();
+    if (explicitConfirmExitOffline) {
+      payload.confirmExitOffline = true;
+    }
+    try {
+      const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
+      settings = res.settings;
+      syncOfflineAudioGuard();
+      // Phase 2.5.1 Anti-Leakage: switching into OfflineStrict IMMEDIATELY kills active cloud WS & browser STT!
+      if (!prevOffline && isOfflineStrictActive()) {
+        teardownActiveCloudOrBrowserAudio();
+      }
+      liveReady = Boolean(res.liveReady);
+      updateModeBanner();
+      broadcastSettingsSync(settings, liveReady);
+      if (!silent) toast('设置已保存');
+    } catch (err) {
+      if (err.status === 409 && err.payload?.settings) {
+        liveReady = Boolean(err.payload.liveReady);
+        populateSettings(err.payload.settings);
+        teardownActiveCloudOrBrowserAudio();
+        updateModeBanner();
+        toast(err.payload.error || '🛡 另一个标签页已开启严格纯离线模式，已同步离线保护');
+        return;
+      }
+      throw err;
+    }
   }
 
   // ---------- Sage Session Reflection & Archive ----------
@@ -1934,12 +2043,34 @@
     });
   }
 
+  function abortActiveDrillRecording() {
+    if (drillRecording) {
+      drillRecording = false;
+      try { drillMic.stop(); } catch (_) {}
+    }
+  }
+
+  function resetDrillSpeakingState(drill) {
+    drillSpeakingState = {
+      status: 'not_attempted',
+      evalId: '',
+      recordingId: '',
+      drillId: drill?.id || '',
+      skill: drill?.skillKey || '',
+      targetText: '',
+      phonemeStatus: '',
+      drillCategory: drill?.category || ''
+    };
+  }
+
   function selectDrill(drill) {
+    drillContextSeq++;
+    abortActiveDrillRecording();
     selectedDrill = drill;
     drillQuizAnswer = null;
     drillQuizStats = { total: 0, right: 0 };
     drillQuizId = `quiz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    drillSpeakingState = { status: 'not_attempted', evalId: '', phonemeStatus: '', drillCategory: drill?.category || '' };
+    resetDrillSpeakingState(drill);
     renderDrillList();
     renderDrillStage(drill, 0);
   }
@@ -2035,8 +2166,17 @@
       speakTTS({ text: o.word, lang: drill.lang, accent: settings.englishAccent, rate: settings.speechRate, slow: true });
     }));
     stage.querySelectorAll('.dr-pick').forEach((b) => b.addEventListener('click', () => {
-      drillSpeakingState = { status: 'not_attempted', evalId: '', phonemeStatus: '', drillCategory: drill.category || '' };
+      drillContextSeq++;
+      abortActiveDrillRecording();
+      resetDrillSpeakingState(drill);
       renderDrillStage(drill, Number(b.dataset.idx));
+    }));
+    stage.querySelectorAll('input[name="dr-mode"]').forEach((r) => r.addEventListener('change', () => {
+      drillContextSeq++;
+      abortActiveDrillRecording();
+      resetDrillSpeakingState(drill);
+      if ($('dr-speaking-state-pill')) $('dr-speaking-state-pill').innerHTML = formatDrillSpeakingBadge();
+      if ($('dr-acoustic-out')) $('dr-acoustic-out').innerHTML = '';
     }));
 
     stage.querySelector('#dr-quiz-play')?.addEventListener('click', () => {
@@ -2090,6 +2230,11 @@
       if (!wav || wav.durationSec < 0.2) return toast('录音时间太短');
       const selfUrl = URL.createObjectURL(wav.blob);
       const refText = currentTargetText();
+      const mySeq = drillContextSeq;
+      const myDrillId = drill.id;
+      const mySkill = drill.skillKey;
+      const myLang = drill.lang;
+      const recId = `rec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const out = $('dr-acoustic-out');
       out.innerHTML = `<div class="muted">📈 正在用本机 Praat 提取你的原声与母语示范的双轨半音 F0 曲线…</div>`;
       try {
@@ -2098,11 +2243,19 @@
           body: JSON.stringify({
             userAudioBase64: wav.base64,
             refText,
-            lang: drill.lang,
+            targetText: refText,
+            lang: myLang,
             accent: settings.englishAccent,
+            drillId: myDrillId,
+            skill: mySkill,
+            recordingId: recId,
             drillCategory: drill.category || ''
           })
         });
+        // Phase 2.5.1 Race Guard: if user switched drill/word/mode while Praat was running, discard stale response!
+        if (mySeq !== drillContextSeq || selectedDrill?.id !== myDrillId || currentTargetText() !== refText) {
+          return;
+        }
         const rep = res.report;
         const st = (!rep.quality?.ok || rep.verdict === 'insufficient_evidence')
           ? 'insufficient_evidence'
@@ -2110,6 +2263,10 @@
         drillSpeakingState = {
           status: st,
           evalId: rep.evaluationId || '',
+          recordingId: recId,
+          drillId: myDrillId,
+          skill: mySkill,
+          targetText: refText,
           phonemeStatus: rep.phonemeStatus || '',
           drillCategory: drill.category || ''
         };
@@ -2124,10 +2281,12 @@
         requestAnimationFrame(() => drawF0Canvas($('dr-f0-canvas'), rep));
         $('dr-play-self')?.addEventListener('click', () => new Audio(selfUrl).play().catch(() => {}));
         $('dr-ab-compare')?.addEventListener('click', () => {
-          compareSelfAndTTS({ selfAudioUrl: selfUrl, text: refText, lang: drill.lang, accent: settings.englishAccent, rate: settings.speechRate });
+          compareSelfAndTTS({ selfAudioUrl: selfUrl, text: refText, lang: myLang, accent: settings.englishAccent, rate: settings.speechRate });
         });
       } catch (err) {
-        drillSpeakingState = { status: 'insufficient_evidence', evalId: '', phonemeStatus: '', drillCategory: drill.category || '' };
+        if (mySeq !== drillContextSeq || selectedDrill?.id !== myDrillId) return;
+        resetDrillSpeakingState(drill);
+        drillSpeakingState.status = 'insufficient_evidence';
         if ($('dr-speaking-state-pill')) $('dr-speaking-state-pill').innerHTML = formatDrillSpeakingBadge();
         out.innerHTML = `<div style="color:var(--amber);font-size:12.5px;">⚠ 声学分析暂不可用：${esc(err.message)}（请确认本地引擎 127.0.0.1:3891 已启动）</div>
           <div class="msg-actions" style="margin-top:6px;"><button class="tiny-btn" id="dr-play-self">▶ 仍可回放自己的原声</button></div>`;
@@ -2136,12 +2295,15 @@
     });
 
     stage.querySelector('#dr-save-profile')?.addEventListener('click', async () => {
+      const targetTxt = currentTargetText();
       const res = await api('/api/profile/drill', {
         method: 'POST',
         body: JSON.stringify({
+          drillId: drill.id,
+          recordingId: drillSpeakingState.recordingId || '',
           lang: drill.lang,
           skill: drill.skillKey,
-          example: curOpt.word,
+          example: targetTxt,
           quizId: drillQuizId,
           listeningTotal: drillQuizStats.total,
           listeningRight: drillQuizStats.right,
@@ -2329,7 +2491,7 @@
         settings.targetLang = b.dataset.lang;
         document.querySelectorAll('#lang-switch .seg-btn').forEach((x) => x.classList.toggle('active', x === b));
         resetConversation();
-        saveSettings(true);
+        savePreferences({ targetLang: b.dataset.lang });
       });
     });
 
@@ -2339,25 +2501,34 @@
         mode = b.dataset.mode;
         document.querySelectorAll('#mode-pills .mode-btn').forEach((x) => x.classList.toggle('active', x === b));
         updateModeBanner();
-        saveSettings(true);
+        savePreferences({ mode });
       });
     });
 
     $('btn-toggle-offline')?.addEventListener('click', async (e) => {
       e.currentTarget.blur();
       teardownActiveCloudOrBrowserAudio();
-      const nextOffline = !(settings.offlineStrict || settings.engine === 'local');
-      settings.offlineStrict = nextOffline;
-      settings.engine = nextOffline ? 'local' : 'auto';
-      if ($('set-offline-strict')) $('set-offline-strict').checked = nextOffline;
-      if ($('set-engine')) $('set-engine').value = settings.engine;
-      syncOfflineAudioGuard();
-      await saveSettings(true);
-      if (nextOffline) {
-        const ok = await checkLocalEngineStatus(true);
-        toast(ok ? '🛡 已切入严格纯离线模式（100% 本地 M5 推理，已断开全部云端连接与浏览器语音）' : '🛡 已开启严格纯离线模式（请先运行 ./scripts/start-local-engine.sh 启动本地引擎）');
-      } else {
-        toast('☁️ 已切换回云端模式');
+      const nextOffline = !isOfflineStrictActive();
+      try {
+        const res = await api('/api/settings/offline', {
+          method: 'POST',
+          body: JSON.stringify({ offlineStrict: nextOffline, confirmExitOffline: !nextOffline })
+        });
+        settings = res.settings;
+        liveReady = Boolean(res.liveReady);
+        if ($('set-offline-strict')) $('set-offline-strict').checked = Boolean(settings.offlineStrict);
+        if ($('set-engine')) $('set-engine').value = settings.engine;
+        syncOfflineAudioGuard();
+        updateModeBanner();
+        broadcastSettingsSync(settings, liveReady);
+        if (nextOffline) {
+          const ok = await checkLocalEngineStatus(true);
+          toast(ok ? '🛡 已切入严格纯离线模式（所有标签页已同步离线保护并断开云端连接）' : '🛡 已开启严格纯离线模式（请先运行 ./scripts/start-local-engine.sh 启动本地引擎）');
+        } else {
+          toast('☁️ 已显式退出纯离线，切换回云端模式');
+        }
+      } catch (err) {
+        toast(err.message);
       }
     });
     $('btn-check-local')?.addEventListener('click', () => checkLocalEngineStatus(false));
@@ -2368,15 +2539,19 @@
       });
     });
 
-    $('level-select').addEventListener('change', () => saveSettings(true));
-    $('feedback-style').addEventListener('change', () => saveSettings(true));
-    $('chk-show-zh').addEventListener('change', (e) => { e.target.blur(); renderMessages(); saveSettings(true); });
+    $('level-select').addEventListener('change', () => savePreferences({ level: $('level-select').value }));
+    $('feedback-style').addEventListener('change', () => savePreferences({ feedbackStyle: $('feedback-style').value }));
+    $('chk-show-zh').addEventListener('change', (e) => {
+      e.target.blur();
+      renderMessages();
+      savePreferences({ showTranslation: $('chk-show-zh').checked });
+    });
     $('btn-reflect-session')?.addEventListener('click', (e) => { e.currentTarget.blur(); generateSessionReflection(); });
     $('btn-close-reflection')?.addEventListener('click', () => { $('reflection-modal').hidden = true; });
     $('reflection-modal')?.addEventListener('click', (e) => { if (e.target === $('reflection-modal')) $('reflection-modal').hidden = true; });
     $('chk-mentor-memory')?.addEventListener('change', async (e) => {
       e.target.blur();
-      await saveSettings(true);
+      await savePreferences({ enableMentorMemory: e.target.checked });
       loadReflections();
       toast(e.target.checked ? '🧠 已启用导师长期记忆' : '已暂停导师长期记忆');
     });
@@ -2529,8 +2704,11 @@
     $('vocab-lang-filter').addEventListener('change', renderVocab);
     $('vocab-status-filter').addEventListener('change', renderVocab);
 
-    // Settings
-    $('btn-save-settings').addEventListener('click', () => saveSettings(false));
+    // Settings (explicit user click on Save Settings passes confirmExitOffline when user intentionally unchecked offlineStrict on current revision)
+    $('btn-save-settings').addEventListener('click', () => {
+      const explicitExit = Boolean(settings?.offlineStrict) && Boolean($('set-offline-strict') && !$('set-offline-strict').checked);
+      saveSettings(false, explicitExit).catch((err) => toast(err.message));
+    });
     $('select-gemini-live').addEventListener('change', (e) => {
       $('set-gemini-live').value = e.target.value;
     });

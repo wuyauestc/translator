@@ -228,7 +228,106 @@ async def run_browser_cdp_checks(base_url: str) -> dict[str, Any]:
             r1 = await cdp("Runtime.evaluate", {"expression": js_drill, "awaitPromise": True, "returnByValue": True})
             drill_res = r1.get("result", {}).get("value", {})
 
-            # 2. Simulate OfflineStrict + /api/tts failure + mock cloud voice {localService: false}
+            # 1b. Incremental blind-listening Q1 save -> Q2 save in same drill session MUST record 2 (not 1)!
+            js_inc_quiz = """
+            (async () => {
+              const OrigAudio = window.Audio;
+              window.Audio = function() { return { play: () => Promise.resolve(), pause: () => {} }; };
+              try {
+                document.getElementById('dr-quiz-play')?.click();
+                await new Promise(r => setTimeout(r, 80));
+                document.querySelector('.quiz-choice-btn')?.click();
+                await new Promise(r => setTimeout(r, 80));
+                document.getElementById('dr-save-profile')?.click();
+                await new Promise(r => setTimeout(r, 220));
+
+                document.getElementById('dr-quiz-play')?.click();
+                await new Promise(r => setTimeout(r, 80));
+                document.querySelector('.quiz-choice-btn')?.click();
+                await new Promise(r => setTimeout(r, 80));
+                document.getElementById('dr-save-profile')?.click();
+                await new Promise(r => setTimeout(r, 260));
+
+                const prof = await (await fetch('/api/profile')).json();
+                return {
+                  listeningTotal: prof.profile?.drillStats?.listeningTotal || 0,
+                  skillsCount: (prof.profile?.pronunciationSkills || []).length
+                };
+              } finally {
+                window.Audio = OrigAudio;
+              }
+            })()
+            """
+            r_quiz = await cdp("Runtime.evaluate", {"expression": js_inc_quiz, "awaitPromise": True, "returnByValue": True})
+            quiz_res = r_quiz.get("result", {}).get("value", {})
+
+            # 2. Multi-Tab Offline Protection (P0-1):
+            # Reset server to online first, open Tab B so BOTH tabs hold online config,
+            # then click Offline in Tab A, and change learning level in Tab B!
+            await cdp("Runtime.evaluate", {
+                "expression": "fetch('/api/settings/offline', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({offlineStrict:false, confirmExitOffline:true})}).then(()=>location.reload())",
+                "awaitPromise": True,
+            })
+            await asyncio.sleep(1.0)
+            _, _, tab_b_info = http_json(f"http://127.0.0.1:{cdp_port}/json/new?{urllib.parse.quote(base_url, safe=':/')}", method="PUT")
+            tab_b_ws = tab_b_info.get("webSocketDebuggerUrl", "")
+            assert tab_b_ws, f"Failed to open Tab B: {tab_b_info}"
+
+            async with websockets.connect(tab_b_ws, max_size=8_000_000) as ws_b:
+                b_id = 0
+
+                async def cdp_b(method: str, params: dict | None = None):
+                    nonlocal b_id
+                    b_id += 1
+                    my_id = b_id
+                    await ws_b.send(json.dumps({"id": my_id, "method": method, "params": params or {}}))
+                    while True:
+                        m_b = json.loads(await ws_b.recv())
+                        if m_b.get("id") == my_id:
+                            return m_b.get("result", {})
+
+                await cdp_b("Runtime.enable")
+                # Wait until Tab B finishes init() in online mode!
+                await cdp_b("Runtime.evaluate", {
+                    "expression": """
+                    (async () => {
+                      for (let i = 0; i < 30; i++) {
+                        const btn = document.getElementById('btn-toggle-offline');
+                        if (btn && btn.textContent.includes('云端')) break;
+                        await new Promise(r => setTimeout(r, 100));
+                      }
+                      return true;
+                    })()
+                    """,
+                    "awaitPromise": True,
+                })
+
+                # Now Tab A clicks #btn-toggle-offline -> enters strict offline!
+                await cdp("Runtime.evaluate", {
+                    "expression": "(async()=>{ document.getElementById('btn-toggle-offline')?.click(); await new Promise(r=>setTimeout(r, 450)); })()",
+                    "awaitPromise": True,
+                })
+
+                # Now Tab B adjusts learning level to 'advanced' WITHOUT touching offline button!
+                js_tab_b = """
+                (async () => {
+                  const sel = document.getElementById('level-select');
+                  sel.value = 'advanced';
+                  sel.dispatchEvent(new Event('change'));
+                  await new Promise(r => setTimeout(r, 450));
+                  const cfg = await (await fetch('/api/settings')).json();
+                  return {
+                    serverOfflineStrict: cfg.settings?.offlineStrict,
+                    serverEngine: cfg.settings?.engine,
+                    serverLevel: cfg.settings?.level,
+                    tabBPillOffline: document.getElementById('btn-toggle-offline')?.classList.contains('is-offline')
+                  };
+                })()
+                """
+                rb = await cdp_b("Runtime.evaluate", {"expression": js_tab_b, "awaitPromise": True, "returnByValue": True})
+                multitab_res = rb.get("result", {}).get("value", {})
+
+            # 3. Simulate OfflineStrict + /api/tts failure + mock cloud voice {localService: false}
             js_tts = """
             (async () => {
               let spokenCount = 0;
@@ -254,7 +353,12 @@ async def run_browser_cdp_checks(base_url: str) -> dict[str, Any]:
             r2 = await cdp("Runtime.evaluate", {"expression": js_tts, "awaitPromise": True, "returnByValue": True})
             tts_res = r2.get("result", {}).get("value", {})
 
-            return {"drillBlankSaveTwice": drill_res, "offlineBrowserTTSGuard": tts_res}
+            return {
+                "drillBlankSaveTwice": drill_res,
+                "incrementalBlindListeningTwoSaves": quiz_res,
+                "multiTabOfflineProtection": multitab_res,
+                "offlineBrowserTTSGuard": tts_res,
+            }
     finally:
         chrome_proc.terminate()
         try:
@@ -383,27 +487,36 @@ async def run_live_ws_benchmarks(go_port: int) -> dict[str, Any]:
 
 
 def run_independent_11_sentence_benchmark() -> dict[str, Any]:
-    """[REAL M5 HARDWARE] Independent 11-sentence EN+ZH / JA+ZH / pure-JA ASR + Classifier benchmark."""
+    """
+    [REAL M5 HARDWARE] Independent 14-sentence EN+ZH / JA+ZH / Pure-JA (including Japanese Kango!) ASR + Classifier benchmark.
+    Strict metric: `exactTargetBridgeRetained` requires the ACTUAL expected Chinese target phrase (`zh_key`)
+    to appear in `verbatimTranscript` (NEVER counts generic unrelated Chinese or mere `has_zh` as retention!).
+    """
     cases = [
         # 4 EN+ZH (zero overlap with init_prompt)
         ("en_zh", "en", "I forgot to bring my 充电宝.", [("en", "I forgot to bring my"), ("zh", "充电宝")], "充电宝"),
-        ("en_zh", "en", "Could you help me 办一下退税？", [("en", "Could you help me"), ("zh", "办一下退税")], "退税"),
-        ("en_zh", "en", "My flight was delayed because of 那个暴雨.", [("en", "My flight was delayed because of"), ("zh", "那个暴雨")], "暴雨"),
+        ("en_zh", "en", "Could you help me 办一下退税？", [("en", "Could you help me"), ("zh", "办一下退税")], "办一下退税"),
+        ("en_zh", "en", "My flight was delayed because of 那个暴雨.", [("en", "My flight was delayed because of"), ("zh", "那个暴雨")], "那个暴雨"),
         ("en_zh", "en", "I don't know how to say 性价比 in English.", [("en", "I don't know how to say"), ("zh", "性价比"), ("en", "in English")], "性价比"),
         # 4 JA+ZH (zero overlap with init_prompt)
-        ("ja_zh", "ja", "明日、我要去银行办手续。", [("ja", "明日"), ("zh", "我要去银行办手续")], "银行"),
-        ("ja_zh", "ja", "この料理、ちょっと 太咸了。", [("ja", "この料理、ちょっと"), ("zh", "太咸了")], "咸"),
+        ("ja_zh", "ja", "明日、我要去银行办手续。", [("ja", "明日"), ("zh", "我要去银行办手续")], "我要去银行办手续"),
+        ("ja_zh", "ja", "この料理、ちょっと 太咸了。", [("ja", "この料理、ちょっと"), ("zh", "太咸了")], "太咸了"),
         ("ja_zh", "ja", "駅まで 怎么走 ですか？", [("ja", "駅まで"), ("zh", "怎么走"), ("ja", "ですか")], "怎么走"),
-        ("ja_zh", "ja", "昨日の会議、真的很累 だった。", [("ja", "昨日の会議"), ("zh", "真的很累"), ("ja", "だった")], "累"),
-        # 3 Pure JA controls (must NOT false-positive as Chinese!)
+        ("ja_zh", "ja", "昨日の会議、真的很累 だった。", [("ja", "昨日の会議"), ("zh", "真的很累"), ("ja", "だった")], "真的很累"),
+        # 6 Pure JA controls (including shared Japanese Kango 非常/一定/不要 — must NOT false-positive as Chinese!)
         ("pure_ja", "ja", "図書館。", [("ja", "図書館")], ""),
         ("pure_ja", "ja", "東京大学。", [("ja", "東京大学")], ""),
         ("pure_ja", "ja", "今日は銀行で手続きをしました。", [("ja", "今日は銀行で手続きをしました")], ""),
+        ("pure_ja", "ja", "非常に便利です。", [("ja", "非常に便利です")], ""),
+        ("pure_ja", "ja", "一定の距離を保ってください。", [("ja", "一定の距離を保ってください")], ""),
+        ("pure_ja", "ja", "不要な書類を捨てた。", [("ja", "不要な書類を捨てた")], ""),
     ]
 
     results = []
-    en_zh_retained = 0
-    ja_zh_retained = 0
+    en_zh_exact = 0
+    en_zh_detected = 0
+    ja_zh_exact = 0
+    ja_zh_detected = 0
     pure_ja_fp = 0
 
     for group, target_lang, expected, parts, zh_key in cases:
@@ -419,11 +532,18 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
         heard = data.get("verbatimTranscript", "")
         has_zh = bool(data.get("hasChineseBridge"))
         segs = data.get("segments", [])
-        zh_preserved = bool(zh_key and (zh_key in heard or has_zh))
-        if group == "en_zh" and zh_preserved:
-            en_zh_retained += 1
-        elif group == "ja_zh" and zh_preserved:
-            ja_zh_retained += 1
+        # STRICT non-gameable metric: exact target Chinese phrase must appear verbatim!
+        exact_retained = bool(zh_key and (zh_key in heard))
+        if group == "en_zh":
+            if exact_retained:
+                en_zh_exact += 1
+            if has_zh:
+                en_zh_detected += 1
+        elif group == "ja_zh":
+            if exact_retained:
+                ja_zh_exact += 1
+            if has_zh:
+                ja_zh_detected += 1
         elif group == "pure_ja" and has_zh:
             pure_ja_fp += 1
 
@@ -432,16 +552,18 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
             "expected": expected,
             "verbatim": heard,
             "hasChineseBridge": has_zh,
-            "zhCueRetained": zh_preserved if group != "pure_ja" else None,
+            "exactTargetBridgeRetained": exact_retained if group != "pure_ja" else None,
             "falsePositiveZH": has_zh if group == "pure_ja" else None,
             "latencyMs": data.get("latencyMs", 0),
             "segments": [(s["text"], s["lang"], s["uncertain"]) for s in segs],
         })
 
     return {
-        "enZhBridgeRetention": f"{en_zh_retained}/4 ({en_zh_retained * 25}%)",
-        "jaZhBridgeRetention": f"{ja_zh_retained}/4 ({ja_zh_retained * 25}%)",
-        "pureJaFalsePositiveRate": f"{pure_ja_fp}/3 ({round(pure_ja_fp / 3 * 100, 1)}%)",
+        "enZhExactTargetRetention": f"{en_zh_exact}/4 ({en_zh_exact * 25}%)",
+        "enZhAnyBridgeDetected": f"{en_zh_detected}/4 ({en_zh_detected * 25}%)",
+        "jaZhExactTargetRetention": f"{ja_zh_exact}/4 ({ja_zh_exact * 25}%)",
+        "jaZhAnyBridgeDetected": f"{ja_zh_detected}/4 ({ja_zh_detected * 25}%)",
+        "pureJaFalsePositiveRate": f"{pure_ja_fp}/6 ({round(pure_ja_fp / 6 * 100, 1)}%)",
         "cases": results,
     }
 
@@ -489,18 +611,40 @@ async def main() -> int:
         c_save, _, _ = http_json(f"{base_url}/api/settings", method="POST", body=cfg)
         assert c_save == 200
 
-        # 1. [BROWSER SIMULATED] Blank profile double-save + OfflineStrict browser TTS guard
-        print("\n[1/4] Running Headless Chrome CDP Tests (blank drill save x2 + offline speechSynthesis guard)...")
+        # 1. [BROWSER SIMULATED] Blank profile double-save + Incremental quiz + Multi-tab offline + Offline TTS guard
+        print("\n[1/4] Running Headless Chrome CDP Tests (blank drill x2 + incremental quiz + 2-tab offline + TTS guard)...")
         browser_res = await run_browser_cdp_checks(base_url)
         print(json.dumps(browser_res, ensure_ascii=False, indent=2))
         if not browser_res.get("skipped"):
             assert browser_res["drillBlankSaveTwice"]["skillsCount"] == 0, "FAILED: Blank drill polluted profile!"
             assert browser_res["drillBlankSaveTwice"]["compactMemory"] == "", "FAILED: Blank drill polluted mentor memory!"
+            assert browser_res["incrementalBlindListeningTwoSaves"]["listeningTotal"] == 2, f"FAILED: Incremental quiz expected 2, got {browser_res['incrementalBlindListeningTwoSaves']}"
+            assert browser_res["multiTabOfflineProtection"]["serverOfflineStrict"] is True, f"FAILED: Tab B disabled OfflineStrict! {browser_res['multiTabOfflineProtection']}"
+            assert browser_res["multiTabOfflineProtection"]["serverEngine"] == "local", f"FAILED: Tab B changed engine! {browser_res['multiTabOfflineProtection']}"
+            assert browser_res["multiTabOfflineProtection"]["serverLevel"] == "advanced"
             assert browser_res["offlineBrowserTTSGuard"]["spokenCount"] == 0, "FAILED: Non-local browser voice was invoked under OfflineStrict!"
             assert browser_res["offlineBrowserTTSGuard"]["out"].get("blockedOffline") is True
 
-        # 2. [REAL M5 HARDWARE] Strict Offline Anti-Leakage + Truthful TTS Backend + Outbound TCP Check
-        print("\n[2/4] Running Strict Offline Anti-Leakage, Truthful TTS Backend & Outbound TCP Audit...")
+        # Start continuous background TCP outbound monitor across the entire offline benchmark!
+        py_pids_out = subprocess.run(["lsof", "-ti", ":3891"], capture_output=True, text=True).stdout.split()
+        pids = [go_proc.pid] + [int(p) for p in py_pids_out if p.isdigit()]
+        monitored_leaks: list[str] = []
+        monitor_stop = False
+
+        async def continuous_tcp_monitor():
+            samples = 0
+            while not monitor_stop:
+                leaks = check_outbound_tcp(pids)
+                if leaks:
+                    monitored_leaks.extend(leaks)
+                samples += 1
+                await asyncio.sleep(0.5)
+            return samples
+
+        monitor_task = asyncio.create_task(continuous_tcp_monitor())
+
+        # 2. [REAL M5 HARDWARE] Strict Offline Anti-Leakage + Cross-Drill Binding + Free-Turn Evidence Gate + Truthful TTS
+        print("\n[2/4] Running Strict Offline Anti-Leakage, Cross-Drill Binding, Free-Turn Evidence Gate & Continuous TCP Audit...")
         c_gem, _, _ = http_json(f"{base_url}/api/models/gemini", method="POST", body={"apiKey": "fake"})
         assert c_gem == 403, f"Expected 403 on /api/models/gemini, got {c_gem}"
 
@@ -508,6 +652,75 @@ async def main() -> int:
         bad_cfg["local"]["baseUrl"] = "http://example.com:3891"
         c_bad, _, _ = http_json(f"{base_url}/api/settings", method="POST", body=bad_cfg)
         assert c_bad == 400, f"Expected 400 on non-loopback local.baseUrl, got {c_bad}"
+
+        # P0-2 Real Praat Cross-Drill Rejection: analyze Japanese obasan, then try saving under English think/sink!
+        ja_wav = synth_mixed_wav([("ja", "おばさん")])
+        c_ac, _, ac_res = http_json(
+            f"{base_url}/api/acoustic/analyze",
+            method="POST",
+            body={
+                "userAudioBase64": base64.b64encode(ja_wav).decode("ascii"),
+                "refText": "おばあさん",
+                "targetText": "おばあさん",
+                "lang": "ja",
+                "drillId": "ja_long_vowel",
+                "skill": "日语长短音拍长",
+                "recordingId": "rec_ja_real_1",
+                "drillCategory": "prosody",
+            },
+            timeout=30.0,
+        )
+        assert c_ac == 200 and ac_res.get("report", {}).get("evaluationId"), f"Acoustic analyze failed: {ac_res}"
+        ja_eval_id = ac_res["report"]["evaluationId"]
+        c_cross, _, cross_res = http_json(
+            f"{base_url}/api/profile/drill",
+            method="POST",
+            body={
+                "drillId": "en_th_s",
+                "recordingId": "rec_ja_real_1",
+                "lang": "en",
+                "skill": "英语咬舌音 /θ/ vs /s/",
+                "example": "think",
+                "evaluationId": ja_eval_id,
+                "speakingStatus": "review_suggested",
+            },
+        )
+        assert c_cross == 200 and cross_res.get("recordedSpeaking") is False, f"Cross-drill eval was NOT rejected: {cross_res}"
+
+        # P0-3 Real M5 Free-Conversation Audio Turn: Praat has no ref (insufficient_evidence) -> MUST NOT pollute PronunciationSkills!
+        en_free_wav = synth_mixed_wav([("en", "I think this trip is wonderful.")])
+        c_turn, _, turn_res = http_json(
+            f"{base_url}/api/coach/turn",
+            method="POST",
+            body={
+                "audioBase64": base64.b64encode(en_free_wav).decode("ascii"),
+                "audioMime": "audio/wav",
+                "targetLang": "en",
+                "level": "intermediate",
+            },
+            timeout=65.0,
+        )
+        assert c_turn == 200 and turn_res.get("result", {}).get("evidenceLevel") == "L1", f"Expected L1 on unreferenced local audio turn, got {turn_res}"
+        _, _, prof_after_turn = http_json(f"{base_url}/api/profile")
+        assert len(prof_after_turn.get("profile", {}).get("pronunciationSkills") or []) == 0, f"Free turn polluted profile: {prof_after_turn}"
+
+        # P1-3 Reflection 1800 maxTokens strict 4096 total budget check on real Qwen3 tokenizer!
+        huge_ref_prompt = "SCENARIO_TOP " + (" ".join(["utterance"] * 4200)) + ' RETURN_JSON: {"title":"ok"}'
+        c_chat, _, chat_res = http_json(
+            f"{LOCAL_ENGINE_URL}/chat/json",
+            method="POST",
+            body={
+                "task": "reflection",
+                "systemPrompt": "Return JSON only: {\"title\":\"ok\"}",
+                "prompt": huge_ref_prompt,
+                "maxTokens": 1800,
+                "temperature": 0.1,
+            },
+            timeout=65.0,
+        )
+        assert c_chat == 200, f"Reflection budget check failed: {chat_res}"
+        ref_prompt_toks = int(chat_res.get("promptTokens") or 0)
+        assert 0 < ref_prompt_toks and (ref_prompt_toks + 1800) <= 4096, f"Reflection exceeded 4096 total tokens: prompt={ref_prompt_toks} + 1800 > 4096!"
 
         # Try sneaking online settings into /api/test-engine while server saved OfflineStrict=true
         sneaky_cfg = json.loads(json.dumps(cfg))
@@ -524,30 +737,34 @@ async def main() -> int:
         assert c_en == 200 and len(b_en) > 1000 and tts_src_en == "local-kokoro", f"Unexpected EN TTS: {c_en} {tts_src_en}"
         assert c_ja == 200 and len(b_ja) > 1000 and tts_src_ja == "local-macos-say", f"Unexpected JA TTS: {c_ja} {tts_src_ja}"
 
-        # Find Python local engine PID on 3891 and check non-loopback TCP sockets on BOTH Go + Python
-        py_pids_out = subprocess.run(["lsof", "-ti", ":3891"], capture_output=True, text=True).stdout.split()
-        pids = [go_proc.pid] + [int(p) for p in py_pids_out if p.isdigit()]
-        non_loopback = check_outbound_tcp(pids)
-        offline_summary = {
-            "geminiModelsBlocked403": c_gem == 403,
-            "nonLoopbackUrlBlocked400": c_bad == 400,
-            "testEngineForcedLocal": test_res.get("engineUsed"),
-            "enTtsBackendHeader": tts_src_en,
-            "jaTtsBackendHeader": tts_src_ja,
-            "nonLoopbackOutboundSockets": non_loopback,
-        }
-        print(json.dumps(offline_summary, ensure_ascii=False, indent=2))
-        assert non_loopback == [], f"Detected non-loopback outbound sockets: {non_loopback}"
-
-        # 3. [REAL M5 HARDWARE] Independent 11-Sentence Code-Switch Benchmark
-        print("\n[3/4] Running Independent 11-Sentence EN+ZH / JA+ZH / Pure-JA Benchmark on M5 mlx-whisper...")
+        # 3. [REAL M5 HARDWARE] Independent 14-Sentence Code-Switch & Japanese Kango Benchmark
+        print("\n[3/4] Running Independent 14-Sentence EN+ZH / JA+ZH / 6 Pure-JA (incl. Kango) Benchmark on M5 mlx-whisper...")
         bench_res = run_independent_11_sentence_benchmark()
         print(json.dumps(bench_res, ensure_ascii=False, indent=2))
+        assert bench_res["pureJaFalsePositiveRate"].startswith("0/6"), f"Pure JA Kango false positive! {bench_res['pureJaFalsePositiveRate']}"
 
         # 4. [REAL M5 HARDWARE] Live WS T0->T6 Latency (PTT + Hands-Free) + Barge-In + 4K Token Cap + Memory/Swap
         print("\n[4/4] Running Live WS T0->T6 Latency, Barge-In & 4096-Token Budget Benchmark on M5...")
         live_res = await run_live_ws_benchmarks(iso_port)
         assert live_res["tokenBudgetPassed"], f"4096-token cap failed: {live_res['hugeInputPromptTokens']}"
+
+        monitor_stop = True
+        tcp_samples = await monitor_task
+        offline_summary = {
+            "geminiModelsBlocked403": c_gem == 403,
+            "nonLoopbackUrlBlocked400": c_bad == 400,
+            "crossDrillMismatchRejected": cross_res.get("speakingReason"),
+            "freeTurnEvidenceLevel": turn_res.get("result", {}).get("evidenceLevel"),
+            "reflection1800TotalTokens": ref_prompt_toks + 1800,
+            "testEngineForcedLocal": test_res.get("engineUsed"),
+            "enTtsBackendHeader": tts_src_en,
+            "jaTtsBackendHeader": tts_src_ja,
+            "continuousTcpMonitorSamples": tcp_samples,
+            "nonLoopbackOutboundSockets": monitored_leaks,
+        }
+        print("\n[Offline & Evidence Summary]")
+        print(json.dumps(offline_summary, ensure_ascii=False, indent=2))
+        assert monitored_leaks == [], f"Detected non-loopback outbound sockets during run: {monitored_leaks}"
 
         _, _, health_after = http_json(f"{LOCAL_ENGINE_URL}/health")
         swap_after = get_swap_mb()

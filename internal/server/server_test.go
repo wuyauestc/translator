@@ -109,3 +109,119 @@ func TestEchoTalkServerRoutes(t *testing.T) {
 		t.Fatalf("unattempted drill polluted PronunciationSkills: %+v", profStore.Snapshot().PronunciationSkills)
 	}
 }
+
+func TestPhase251MultiTabOfflineCrossDrillAndClaimEvidence(t *testing.T) {
+	dir := t.TempDir()
+	cfgStore, _ := config.NewStore(dir)
+	vocabStore, _ := vocab.NewStore(dir)
+	refStore, _ := reflection.NewStore(dir)
+	profStore, _ := profile.NewStore(dir)
+	srv := New(cfgStore, vocabStore, refStore, profStore, coach.NewAnalyzer(nil), coach.NewTTSService(nil), live.NewRelay(cfgStore, nil))
+	h := srv.Handler()
+
+	// --- P0-1: Tab A enables OfflineStrict; Tab B (stale config) changes level or posts old config -> MUST NOT disable offline! ---
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/settings/offline", bytes.NewBufferString(`{"offlineStrict":true}`)))
+	if rec.Code != 200 || !cfgStore.Get().OfflineStrict || cfgStore.Get().Engine != "local" {
+		t.Fatalf("failed to enable offlineStrict: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Tab B updates learning level via PATCH /api/settings/preferences
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/api/settings/preferences", bytes.NewBufferString(`{"level":"advanced"}`)))
+	if rec.Code != 200 || !cfgStore.Get().OfflineStrict || cfgStore.Get().Level != "advanced" {
+		t.Fatalf("preferences patch clobbered offlineStrict: %+v", cfgStore.Get())
+	}
+
+	// Tab B posts stale full settings JSON with offlineStrict=false & revision=1 (no confirmExitOffline)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/settings", bytes.NewBufferString(`{"revision":1,"offlineStrict":false,"engine":"auto","level":"advanced"}`)))
+	if rec.Code != http.StatusConflict || !cfgStore.Get().OfflineStrict {
+		t.Fatalf("expected 409 Conflict blocking stale tab offline downgrade, got %d %+v", rec.Code, cfgStore.Get())
+	}
+
+	// --- P0-2: Cross-drill evaluationId mismatch (Japanese obasan eval submitted under English think/sink) MUST be rejected! ---
+	jaRep := coach.AcousticReport{
+		Available:     true,
+		EvidenceLevel: "L3",
+		Verdict:       "review_suggested",
+		Quality:       coach.AcousticQuality{OK: true},
+	}
+	evalID := srv.registerVerifiedEval(coach.AcousticAnalyzeRequest{
+		DrillID:       "ja_long_vowel",
+		Skill:         "日语长短音拍长",
+		Lang:          "ja",
+		DrillCategory: "prosody",
+		TargetText:    "おばさん",
+		RecordingID:   "rec_ja_1",
+	}, &jaRep)
+
+	rec = httptest.NewRecorder()
+	crossBody, _ := json.Marshal(map[string]any{
+		"drillId":        "en_th_s",
+		"recordingId":    "rec_ja_1",
+		"lang":           "en",
+		"skill":          "英语咬舌音 /θ/ vs /s/",
+		"example":        "think",
+		"evaluationId":   evalID,
+		"speakingStatus": "review_suggested",
+	})
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/profile/drill", bytes.NewReader(crossBody)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"recordedSpeaking":false`) {
+		t.Fatalf("cross-drill eval MUST be rejected: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(profStore.Snapshot().PronunciationSkills) != 0 {
+		t.Fatalf("cross-drill race polluted PronunciationSkills: %+v", profStore.Snapshot().PronunciationSkills)
+	}
+
+	// --- P0-3: Free-conversation local turn with Praat insufficient_evidence + mock LLM phoneme claim MUST NOT pollute profile! ---
+	mockLocal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/asr":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                 true,
+				"verbatimTranscript": "I think this is great.",
+				"detectedLang":       "en",
+			})
+		case "/acoustic/analyze":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"report": map[string]any{
+					"available":     true,
+					"evidenceLevel": "L3",
+					"verdict":       "insufficient_evidence",
+					"durationMs":    1800,
+					"medianF0Hz":    185.0,
+					"pitchRangeSt":  5.2,
+					"quality":       map[string]any{"ok": true, "snrDb": 22.0, "durationMs": 1800, "voicedRatio": 0.72},
+					"userCurve":     []any{},
+					"observations":  []string{"无同句示范对照，仅作可视化"},
+				},
+			})
+		case "/chat/json":
+			llmJSON := `{"userHeard":"I think this is great.","verbatimTranscript":"I think this is great.","detectedTargetLang":"en","naturalRewrite":"I think this is great.","pronunciationIssues":[{"word":"think","heardAs":"sink","standard":"/θɪŋk/","issueType":"test phoneme","tip":"hallucinated by text LLM"}],"aiReply":"Glad to hear that!"}`
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "text": llmJSON, "model": "mock-qwen"})
+		}
+	}))
+	defer mockLocal.Close()
+
+	c := cfgStore.Get()
+	c.Local.BaseURL = mockLocal.URL // 127.0.0.1:<port>
+	_, _ = cfgStore.SaveGuarded(c, false)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/coach/turn", bytes.NewBufferString(`{"audioBase64":"UklGRiQAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA=","targetLang":"en","level":"intermediate"}`)))
+	if rec.Code != 200 {
+		t.Fatalf("local coach turn failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"evidenceLevel":"L3"`) && !strings.Contains(rec.Body.String(), `"evidenceLevel":"L1"`) {
+		t.Fatalf("expected turn diagnosis evidenceLevel to be L1 (not L3) when Praat has insufficient_evidence: %s", rec.Body.String())
+	}
+	if len(profStore.Snapshot().PronunciationSkills) != 0 {
+		t.Fatalf("P0-3 FAILED: text-LLM hallucinated phoneme issue polluted L3 profile: %+v", profStore.Snapshot().PronunciationSkills)
+	}
+	if profStore.BuildCompactMemoryPrompt("en") != "" {
+		t.Fatalf("P0-3 FAILED: unverified phoneme issue leaked into mentor memory: %s", profStore.BuildCompactMemoryPrompt("en"))
+	}
+}
+

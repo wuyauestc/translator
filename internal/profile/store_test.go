@@ -111,3 +111,51 @@ func TestWordBoundaryAndSpacedRetrievalMastery(t *testing.T) {
 		t.Fatalf("expected mastered after 3 spaced sessions, got %s", st.Snapshot().CodeSwitchTargets[0].Stage)
 	}
 }
+
+func TestIncrementalListeningQuizAndPersistentLegacyConfirm(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Incremental blind listening within same quizId: Q1 save -> Q2 save MUST total 2!
+	if !st.RecordListeningDrill("quiz_inc_1", 1, 1) {
+		t.Fatalf("expected Q1 save to succeed")
+	}
+	if st.RecordListeningDrill("quiz_inc_1", 1, 1) {
+		t.Fatalf("duplicate Q1 save without new questions MUST return false")
+	}
+	if !st.RecordListeningDrill("quiz_inc_1", 2, 2) {
+		t.Fatalf("expected incremental Q2 save on same quizId to succeed!")
+	}
+	ds := st.Snapshot().DrillStats
+	if ds.ListeningTotal != 2 || ds.ListeningRight != 2 || ds.TotalListeningSessions != 1 {
+		t.Fatalf("expected ListeningTotal=2, ListeningRight=2, Sessions=1, got %+v", ds)
+	}
+
+	// 2. Legacy L3 record without LastEvalID confirmed by user MUST survive restart!
+	st.RecordPronunciationObservation("en", "英语重音节拍", "photography", "legacy tip", "L3", "", true)
+	// Simulate restart #1: unreviewed legacy record without LastEvalID gets flagged SuspectLegacy=true
+	st2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := st2.Snapshot().PronunciationSkills[0]
+	if !sk.SuspectLegacy {
+		t.Fatalf("expected unreviewed legacy L3 record without evalID to be flagged SuspectLegacy on load")
+	}
+	if !st2.ReviewLegacySkill(sk.ID, "confirm") {
+		t.Fatalf("expected ReviewLegacySkill confirm to succeed")
+	}
+	// Simulate restart #2: confirmed record MUST remain SuspectLegacy=false!
+	st3, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skAfter := st3.Snapshot().PronunciationSkills[0]
+	if skAfter.SuspectLegacy || !skAfter.LegacyReviewed {
+		t.Fatalf("confirmed legacy record reverted to SuspectLegacy after restart: %+v", skAfter)
+	}
+}
+

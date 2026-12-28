@@ -29,6 +29,7 @@ type PronunciationSkill struct {
 	EvidenceLevel     string   `json:"evidenceLevel"` // L2 | L3 | L4
 	Status            string   `json:"status"`        // watching | practicing | improving | mastered
 	SuspectLegacy     bool     `json:"suspectLegacy,omitempty"`
+	LegacyReviewed    bool     `json:"legacyReviewed,omitempty"` // persisted so user-confirmed legacy items never revert on restart
 	Examples          []string `json:"examples"`
 	UpdatedAt         int64    `json:"updatedAt"`
 }
@@ -77,6 +78,7 @@ type Data struct {
 	PhrasingHabits      []PhrasingHabit      `json:"phrasingHabits"`
 	DrillStats          DrillStats           `json:"drillStats"`
 	ProcessedEvalIDs    []string             `json:"processedEvalIds,omitempty"`
+	QuizProgress        map[string][2]int    `json:"quizProgress,omitempty"` // quizId -> [recordedTotal, recordedRight] for incremental saves
 }
 
 type Store struct {
@@ -127,14 +129,18 @@ func (s *Store) load() error {
 	if d.ProcessedEvalIDs == nil {
 		d.ProcessedEvalIDs = []string{}
 	}
+	if d.QuizProgress == nil {
+		d.QuizProgress = map[string][2]int{}
+	}
 	s.evalIDIndex = map[string]bool{}
 	for _, id := range d.ProcessedEvalIDs {
 		s.evalIDIndex[id] = true
 	}
-	// Preserve old records, but transparently flag suspect unverified legacy L3 drill records for user review!
+	// Preserve old records, but transparently flag suspect unverified legacy L3 drill records for user review
+	// (ONLY if the user has NOT already reviewed & confirmed them!).
 	for i := range d.PronunciationSkills {
 		sk := &d.PronunciationSkills[i]
-		if sk.EvidenceLevel == "L3" && sk.LastEvalID == "" && sk.SuspectedErrors > 0 {
+		if !sk.LegacyReviewed && sk.EvidenceLevel == "L3" && sk.LastEvalID == "" && sk.SuspectedErrors > 0 {
 			sk.SuspectLegacy = true
 		}
 	}
@@ -538,6 +544,7 @@ func (s *Store) RecordPhrasingHabit(lang, habit, betterPattern string) {
 }
 
 // RecordListeningDrill saves listening discrimination quiz results independently (NEVER creates pronunciation errors!).
+// Supports incremental answers within the same drill session (quizId high-water delta) while remaining 100% idempotent on repeat clicks!
 func (s *Store) RecordListeningDrill(quizID string, total, right int) bool {
 	if total <= 0 {
 		return false
@@ -551,16 +558,43 @@ func (s *Store) RecordListeningDrill(quizID string, total, right int) bool {
 	now := s.nowFn().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if quizID != "" && s.evalIDIndex[quizID] {
-		return false
+	if s.data.QuizProgress == nil {
+		s.data.QuizProgress = map[string][2]int{}
 	}
+
+	deltaTotal := total
+	deltaRight := right
+	isNewSession := true
 	if quizID != "" {
-		s.evalIDIndex[quizID] = true
-		s.data.ProcessedEvalIDs = append(s.data.ProcessedEvalIDs, quizID)
+		prev, exists := s.data.QuizProgress[quizID]
+		if exists {
+			isNewSession = false
+			if total <= prev[0] {
+				return false
+			}
+			deltaTotal = total - prev[0]
+			deltaRight = right - prev[1]
+			if deltaRight < 0 {
+				deltaRight = 0
+			}
+			if deltaRight > deltaTotal {
+				deltaRight = deltaTotal
+			}
+		}
+		if len(s.data.QuizProgress) > 300 && !exists {
+			// Keep map bounded
+			for k := range s.data.QuizProgress {
+				delete(s.data.QuizProgress, k)
+				break
+			}
+		}
+		s.data.QuizProgress[quizID] = [2]int{total, right}
 	}
-	s.data.DrillStats.TotalListeningSessions++
-	s.data.DrillStats.ListeningTotal += total
-	s.data.DrillStats.ListeningRight += right
+	if isNewSession {
+		s.data.DrillStats.TotalListeningSessions++
+	}
+	s.data.DrillStats.ListeningTotal += deltaTotal
+	s.data.DrillStats.ListeningRight += deltaRight
 	s.data.DrillStats.LastDrillAt = now
 	_ = s.persistLocked()
 	return true
@@ -614,6 +648,7 @@ func (s *Store) ReviewLegacySkill(id, action string) bool {
 			switch action {
 			case "confirm":
 				s.data.PronunciationSkills[i].SuspectLegacy = false
+				s.data.PronunciationSkills[i].LegacyReviewed = true
 				s.data.PronunciationSkills[i].UpdatedAt = s.nowFn().UnixMilli()
 			case "delete":
 				s.data.PronunciationSkills = append(s.data.PronunciationSkills[:i], s.data.PronunciationSkills[i+1:]...)

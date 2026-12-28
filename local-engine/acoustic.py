@@ -187,6 +187,40 @@ def extract_f0_semitone_curve(samples: np.ndarray, sr: int, max_points: int = 80
     }
 
 
+def measure_max_internal_pause_ms(curve: list[dict[str, Any]]) -> int:
+    """
+    Measure the longest internal low-energy closure / silence gap (ms) strictly INSIDE
+    active speech (between the first and last voiced/active frames).
+    Detects missing stop-closure geminates (促音 っ) or mid-utterance hesitation pauses.
+    """
+    if len(curve) < 4:
+        return 0
+    active_idx = [i for i, p in enumerate(curve) if (p.get("st") is not None) or float(p.get("rms") or 0.0) >= 0.08]
+    if len(active_idx) < 2:
+        return 0
+    first_i, last_i = active_idx[0], active_idx[-1]
+    if last_i - first_i < 2:
+        return 0
+
+    max_gap_sec = 0.0
+    gap_start: float | None = None
+    for i in range(first_i, last_i + 1):
+        p = curve[i]
+        is_silent = float(p.get("rms") or 0.0) < 0.06 and (p.get("st") is None)
+        t_cur = float(p.get("t") or 0.0)
+        if is_silent:
+            if gap_start is None:
+                prev_t = float(curve[max(first_i, i - 1)].get("t") or t_cur)
+                gap_start = 0.5 * (prev_t + t_cur)
+        else:
+            if gap_start is not None:
+                prev_t = float(curve[i - 1].get("t") or t_cur)
+                gap_end = 0.5 * (prev_t + t_cur)
+                max_gap_sec = max(max_gap_sec, gap_end - gap_start)
+                gap_start = None
+    return int(round(max_gap_sec * 1000))
+
+
 def _resample_voiced_contour(curve: list[dict[str, Any]], bins: int = 24) -> tuple[np.ndarray, np.ndarray]:
     """
     Resample a curve onto normalized [0..1] relative timeline bins ONLY where voiced frames exist.
@@ -374,8 +408,11 @@ def analyze_acoustic_pair(
         )
         observations.append("【音高走势】" + pitch_analysis["summary"])
 
-        # 2. Independent Duration / Rhythm Analysis (preserving original unwarped duration!)
+        # 2. Independent Duration / Rhythm & Internal Pause/Closure Analysis (preserving original unwarped duration!)
         dur_ratio = round(user_feat["durationMs"] / max(1, ref_feat["durationMs"]), 2)
+        user_pause_ms = measure_max_internal_pause_ms(user_feat["curve"])
+        ref_pause_ms = measure_max_internal_pause_ms(ref_feat["curve"])
+        pause_mismatch = False
         dur_verdict = "clear"
         if dur_ratio < 0.72:
             dur_verdict = "review_suggested"
@@ -388,11 +425,25 @@ def analyze_acoustic_pair(
             dur_msg = f"总时长偏长（示范比 {dur_ratio:.2f}x），词间停顿或拖拍偏多。"
         else:
             dur_msg = f"总时长比例稳健（你的 {user_feat['durationMs']}ms vs 示范 {ref_feat['durationMs']}ms，比例 {dur_ratio:.2f}x）。"
+
+        # Check internal silence / geminate stop-closure mismatch even when overall duration matches!
+        if ref_pause_ms >= 140 and user_pause_ms < ref_pause_ms * 0.45 and (ref_pause_ms - user_pause_ms) >= 100:
+            dur_verdict = "review_suggested"
+            pause_mismatch = True
+            dur_msg += f" 示范句中存在约 {ref_pause_ms}ms 的内部闭塞/停顿区间（如促音っ或分句停顿），而你的录音连续无停顿（{user_pause_ms}ms），建议复听拍长结构。"
+        elif user_pause_ms >= 220 and ref_pause_ms < 80 and (user_pause_ms - ref_pause_ms) >= 150:
+            dur_verdict = "review_suggested"
+            pause_mismatch = True
+            dur_msg += f" 句中出现约 {user_pause_ms}ms 的额外停顿（示范仅 {ref_pause_ms}ms），建议复听连贯度。"
+
         duration_analysis = {
             "verdict": dur_verdict,
             "durationMs": user_feat["durationMs"],
             "refDurationMs": ref_feat["durationMs"],
             "durationRatio": dur_ratio,
+            "internalPauseMs": user_pause_ms,
+            "refInternalPauseMs": ref_pause_ms,
+            "pauseMismatch": pause_mismatch,
             "summary": dur_msg,
         }
         observations.append("【时长节拍】" + dur_msg)
