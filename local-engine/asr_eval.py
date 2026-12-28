@@ -135,6 +135,79 @@ def classify_zh_target_match(zh_target: str, raw_transcript: str) -> tuple[str, 
     return "missed_or_assimilated", edit_distance_seq(target, norm_clean)
 
 
+def score_ja_context_with_slots(parts: list[tuple[str, str]], raw_transcript: str) -> tuple[float | None, float | None]:
+    """
+    Measure Japanese surrounding-context CER & Recall WITHOUT applying Chinese Traditional->Simplified
+    mapping to Japanese Kanji (preserving 語/週/駅/etc.) and WITHOUT double-counting Chinese bridge errors
+    into Japanese context error rate:
+      - Expands ('ja', txt) parts into exact expected Japanese character tokens
+      - Models each ('zh', txt) part as a bounded wildcard slot absorbing up to max(2*len, len+3) chars at 0 JA cost
+    """
+    tokens: list[tuple[str, Any]] = []
+    total_ja = 0
+    for lg, txt in parts:
+        cleaned = katakana_to_hiragana(strip_punct(txt))
+        if not cleaned:
+            continue
+        if lg == "ja":
+            for ch in cleaned:
+                tokens.append(("ja", ch))
+                total_ja += 1
+        else:
+            max_absorb = max(len(cleaned) * 2, len(cleaned) + 3)
+            tokens.append(("slot", max_absorb))
+
+    if total_ja == 0:
+        return None, None
+
+    hyp = katakana_to_hiragana(strip_punct(raw_transcript))
+    m, n = len(tokens), len(hyp)
+
+    # 1. Minimum Japanese-context edit distance DP
+    INF = 10**9
+    dp = [[INF] * (n + 1) for _ in range(m + 1)]
+    for j in range(n + 1):
+        dp[0][j] = j
+
+    # 2. Maximum Japanese-context matched characters DP (for recall)
+    mdp = [[0] * (n + 1) for _ in range(m + 1)]
+
+    for i in range(1, m + 1):
+        kind, val = tokens[i - 1]
+        if kind == "ja":
+            dp[i][0] = dp[i - 1][0] + 1
+            mdp[i][0] = mdp[i - 1][0]
+            for j in range(1, n + 1):
+                cost = 0 if hyp[j - 1] == val else 1
+                dp[i][j] = min(
+                    dp[i - 1][j] + 1,      # delete expected JA char
+                    dp[i][j - 1] + 1,      # insert extra char in JA region
+                    dp[i - 1][j - 1] + cost,
+                )
+                mdp[i][j] = max(
+                    mdp[i - 1][j],
+                    mdp[i][j - 1],
+                    mdp[i - 1][j - 1] + (1 if cost == 0 else 0),
+                )
+        else:
+            max_abs = int(val)
+            for j in range(n + 1):
+                lo = max(0, j - max_abs)
+                best_edit = min(dp[i - 1][j - k] for k in range(0, j - lo + 1))
+                if j > 0:
+                    best_edit = min(best_edit, dp[i][j - 1] + 1)
+                dp[i][j] = best_edit
+
+                best_match = max(mdp[i - 1][j - k] for k in range(0, j - lo + 1))
+                if j > 0:
+                    best_match = max(best_match, mdp[i][j - 1])
+                mdp[i][j] = best_match
+
+    cer = round(dp[m][n] / total_ja, 3)
+    recall = round(mdp[m][n] / total_ja, 3)
+    return cer, recall
+
+
 def evaluate_asr_case(
     group: str,
     expected: str,
@@ -172,16 +245,9 @@ def evaluate_asr_case(
             errors.append(f"zh_{zh_tier}")
 
     elif group == "ja_zh":
-        ref_ja = katakana_to_hiragana(strip_punct("".join(txt for lg, txt in parts if lg == "ja")))
-        # Strip target Chinese phrase (in simplified or traditional glyph form) before scoring JA frame
-        hyp_for_ja = strip_punct(normalize_trad_glyphs(raw)).replace(strip_punct(zh_target), "")
-        hyp_ja = katakana_to_hiragana(hyp_for_ja)
-        if ref_ja:
-            dist = edit_distance_seq(ref_ja, hyp_ja)
-            ja_cer = round(dist / len(ref_ja), 3)
-            ja_recall = round(lcs_length(ref_ja, hyp_ja) / len(ref_ja), 3)
-            if ja_recall < 0.6:
-                errors.append("ja_context_lost")
+        ja_cer, ja_recall = score_ja_context_with_slots(parts, raw)
+        if ja_recall is not None and ja_recall < 0.6:
+            errors.append("ja_context_lost")
         if zh_tier not in ("exact_simplified", "trad_glyph_normalized"):
             errors.append(f"zh_{zh_tier}")
 

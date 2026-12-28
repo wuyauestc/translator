@@ -122,10 +122,11 @@ func ResolveDataDir() (string, error) {
 }
 
 type Store struct {
-	mu       sync.RWMutex
-	path     string
-	settings Settings
-	onlineCh chan struct{} // open while online; closed immediately when OfflineStrict turns ON
+	mu           sync.RWMutex
+	path         string
+	settings     Settings
+	nextCancelID uint64
+	cloudCancels map[uint64]context.CancelFunc
 }
 
 func NewStore(dataDir string) (*Store, error) {
@@ -133,15 +134,11 @@ func NewStore(dataDir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		path:     filepath.Join(dataDir, "config.json"),
-		settings: DefaultSettings(),
-		onlineCh: make(chan struct{}),
+		path:         filepath.Join(dataDir, "config.json"),
+		settings:     DefaultSettings(),
+		cloudCancels: make(map[uint64]context.CancelFunc),
 	}
 	_ = s.load()
-	if s.settings.OfflineStrict {
-		close(s.onlineCh)
-		s.onlineCh = nil
-	}
 	return s, nil
 }
 
@@ -195,27 +192,27 @@ func ResolveCredentials(next *Settings, cur Settings) {
 	next.DeepSeek.HasKey = false
 }
 
-// CloudContext returns a context that is canceled immediately if OfflineStrict is already active
-// OR the instant OfflineStrict is enabled while an outbound cloud request is in flight.
+// CloudContext returns a context that is synchronously canceled before SetOfflineStrict / SaveGuarded returns
+// whenever OfflineStrict or local engine mode becomes active (zero helper goroutines, zero scheduling race).
 func (s *Store) CloudContext(parent context.Context) (context.Context, context.CancelFunc) {
-	s.mu.RLock()
-	offline := s.settings.OfflineStrict || s.settings.Engine == "local"
-	ch := s.onlineCh
-	s.mu.RUnlock()
-
 	ctx, cancel := context.WithCancel(parent)
-	if offline || ch == nil {
+	s.mu.Lock()
+	if s.settings.OfflineStrict || s.settings.Engine == "local" {
+		s.mu.Unlock()
 		cancel()
 		return ctx, cancel
 	}
-	go func() {
-		select {
-		case <-ch:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, cancel
+	s.nextCancelID++
+	id := s.nextCancelID
+	s.cloudCancels[id] = cancel
+	s.mu.Unlock()
+
+	return ctx, func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.cloudCancels, id)
+		s.mu.Unlock()
+	}
 }
 
 func fillDefaults(cfg *Settings) {
@@ -344,13 +341,11 @@ func (s *Store) persistLocked(next Settings) (Settings, error) {
 		_ = os.Remove(tmp)
 		return s.settings, err
 	}
-	if next.OfflineStrict {
-		if s.onlineCh != nil {
-			close(s.onlineCh)
-			s.onlineCh = nil
+	if next.OfflineStrict || next.Engine == "local" {
+		for id, cancel := range s.cloudCancels {
+			cancel()
+			delete(s.cloudCancels, id)
 		}
-	} else if s.onlineCh == nil {
-		s.onlineCh = make(chan struct{})
 	}
 	s.settings = next
 	return s.settings, nil

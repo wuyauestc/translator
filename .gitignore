@@ -26,3 +26,5 @@ Thumbs.db
 config.json
 vocab.json
 reflections.json
+profile.json
+local-engine/human_corpus/

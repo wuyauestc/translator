@@ -114,6 +114,25 @@ class TestASREvaluationMetrics(unittest.TestCase):
         self.assertEqual(rep["jaZh"]["glyphNormalizedHits"], 1)
         # Both '西手間' (->'西手间' vs '洗手间') and '沒定酒店' (->'没定酒店' vs '没订酒店') are 1-char edit-distance typos
         self.assertEqual(rep["jaZh"]["near1CharTypoCount"], 2)
+        # In all 3 ja_zh sentences above, the Japanese surrounding context itself is 100% accurate (0.0 CER, 1.0 Recall)
+        self.assertEqual(rep["jaZh"]["avgJaContextCER"], 0.0)
+        self.assertEqual(rep["jaZh"]["avgJaContextRecall"], 1.0)
+
+    def test_oracle_ground_truth_reference_has_zero_error(self):
+        # Feeding exact ground-truth expected sentences MUST yield 0.0 WER/CER and 1.0 Recall across every group!
+        full_held_out = SAMPLE_CORPUS + [
+            ("ja_zh", "この靴は少し 太小了 と思います。", [("ja", "この靴は少し"), ("zh", "太小了"), ("ja", "と思います")], "太小了"),
+            ("ja_zh", "今日は残業で、ちょっと 来不及了。", [("ja", "今日は残業で、ちょっと"), ("zh", "来不及了")], "来不及"),
+            ("ja_zh", "カードを忘れたので、扫码支付 できますか？", [("ja", "カードを忘れたので"), ("zh", "扫码支付"), ("ja", "できますか")], "扫码支付"),
+        ]
+        cases = [evaluate_asr_case(g, exp, pts, zh, exp) for g, exp, pts, zh in full_held_out]
+        rep = summarize_asr_corpus(cases)
+        self.assertTrue(rep["integrityGatePassed"])
+        self.assertEqual(rep["enZh"]["avgEnContextWER"], 0.0)
+        self.assertEqual(rep["enZh"]["avgEnContextRecall"], 1.0)
+        self.assertEqual(rep["jaZh"]["avgJaContextCER"], 0.0)
+        self.assertEqual(rep["jaZh"]["avgJaContextRecall"], 1.0)
+        self.assertEqual(rep["pureJa"]["avgCER"], 0.0)
 
 
 if __name__ == "__main__":
