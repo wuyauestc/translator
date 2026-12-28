@@ -102,6 +102,27 @@ def lcs_length(a: list[Any] | str, b: list[Any] | str) -> int:
     return dp[n]
 
 
+def _excise_matched_zh_spans_for_en(raw_text: str, parts: list[tuple[str, str]], zh_target: str) -> str:
+    """
+    Deduct at most one matched occurrence per annotated non-English span (e.g. 'AA制', '5G网络')
+    before tokenizing English context words, without hardcoding any special vocabulary and while
+    still counting any extra unannotated English words as WER insertion errors.
+    """
+    s = normalize_quotes(raw_text)
+    zh_spans = [normalize_quotes(txt).strip() for lg, txt in parts if lg != "en" and txt and txt.strip()]
+    if not zh_spans and zh_target and zh_target.strip():
+        zh_spans = [normalize_quotes(zh_target).strip()]
+    for sp in zh_spans:
+        s_fold = s.translate(TRAD_TO_SIMP_TABLE).lower()
+        sp_fold = sp.translate(TRAD_TO_SIMP_TABLE).lower()
+        if not sp_fold:
+            continue
+        idx = s_fold.find(sp_fold)
+        if idx != -1:
+            s = s[:idx] + " " + s[idx + len(sp_fold) :]
+    return s
+
+
 def extract_en_words(s: str) -> list[str]:
     cleaned = normalize_quotes(s).lower()
     return [w.strip("'") for w in RE_EN_WORDS.findall(cleaned) if w.strip("'")]
@@ -234,7 +255,7 @@ def evaluate_asr_case(
 
     if group == "en_zh":
         ref_en_words = extract_en_words(" ".join(txt for lg, txt in parts if lg == "en"))
-        hyp_en_words = extract_en_words(raw)
+        hyp_en_words = extract_en_words(_excise_matched_zh_spans_for_en(raw, parts, zh_target))
         if ref_en_words:
             dist = edit_distance_seq(ref_en_words, hyp_en_words)
             en_wer = round(dist / len(ref_en_words), 3)

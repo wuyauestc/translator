@@ -134,6 +134,92 @@ class TestASREvaluationMetrics(unittest.TestCase):
         self.assertEqual(rep["jaZh"]["avgJaContextRecall"], 1.0)
         self.assertEqual(rep["pureJa"]["avgCER"], 0.0)
 
+    def test_all_36_phase26_prompts_oracle_zero_error_and_extra_en_penalized(self):
+        import sys
+        from pathlib import Path
+
+        scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from phase26_human_corpus import DEFAULT_PROMPTS
+
+        self.assertEqual(len(DEFAULT_PROMPTS), 36)
+        cases = [
+            evaluate_asr_case(p["group"], p["text"], [(a, b) for a, b in p["parts"]], p["zh"], p["text"])
+            for p in DEFAULT_PROMPTS
+        ]
+        for p, c in zip(DEFAULT_PROMPTS, cases):
+            self.assertEqual(c["errorTypes"], [], f"Prompt {p['id']} had unexpected oracle error: {c}")
+            if p["group"] == "en_zh":
+                self.assertEqual(c["enContextWER"], 0.0, f"Prompt {p['id']} enContextWER != 0: {c}")
+            elif p["group"] == "ja_zh":
+                self.assertEqual(c["jaContextCER"], 0.0, f"Prompt {p['id']} jaContextCER != 0: {c}")
+            else:
+                self.assertEqual(c["pureJaCER"], 0.0, f"Prompt {p['id']} pureJaCER != 0: {c}")
+
+        rep = summarize_asr_corpus(cases)
+        self.assertTrue(rep["integrityGatePassed"])
+        self.assertEqual(rep["enZh"]["avgEnContextWER"], 0.0)
+        self.assertEqual(rep["jaZh"]["avgJaContextCER"], 0.0)
+        self.assertEqual(rep["pureJa"]["avgCER"], 0.0)
+
+        # Extra unannotated English words MUST still be counted as WER insertion errors!
+        ez06 = next(p for p in DEFAULT_PROMPTS if p["id"] == "ez_06")
+        extra_en = evaluate_asr_case(
+            ez06["group"],
+            ez06["text"],
+            [(a, b) for a, b in ez06["parts"]],
+            ez06["zh"],
+            "Let's actually go AA制 for dinner tonight so it's simple.",
+        )
+        self.assertGreater(extra_en["enContextWER"], 0.0)
+
+    def test_phase26_eval_incomplete_recordings_never_returns_ok_true(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import phase26_human_corpus as p26
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Only 1 of 36 WAVs recorded -> evaluate_full_corpus MUST return ok=False!
+            (tmp_path / "jz_01.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+            manifest = {
+                "prompts": p26.DEFAULT_PROMPTS,
+                "recordings": {"jz_01": {"wavFile": "jz_01.wav", "durationSec": 1.2}},
+            }
+            (tmp_path / "manifest.json").write_text(__import__("json").dumps(manifest), encoding="utf-8")
+            fake_models = {
+                m: {"status": "BENCHMARKED", "count": 1, "cases": []} for m in p26.MODEL_ORDER
+            }
+            with patch.object(p26, "CORPUS_DIR", tmp_path), patch.object(p26, "MANIFEST_PATH", tmp_path / "manifest.json"), patch.object(p26, "_dispatch_three_models", return_value=(fake_models, [])):
+                rep = p26.evaluate_full_corpus()
+                self.assertFalse(rep["ok"])
+                self.assertFalse(rep["evaluationComplete"])
+                self.assertEqual(len(rep["missingPromptIds"]), 35)
+
+            # Even if all 36 WAVs exist, if ANY of the 3 models fails/skips -> ok MUST be False!
+            all_recs = {}
+            for prm in p26.DEFAULT_PROMPTS:
+                fn = f"{prm['id']}.wav"
+                (tmp_path / fn).write_bytes(b"RIFF" + b"\x00" * 64)
+                all_recs[prm["id"]] = {"wavFile": fn, "durationSec": 1.2}
+            (tmp_path / "manifest.json").write_text(__import__("json").dumps({"prompts": p26.DEFAULT_PROMPTS, "recordings": all_recs}), encoding="utf-8")
+            skipped_models = {
+                "whisper-large-v3-turbo": {"status": "BENCHMARKED", "count": 36},
+                "SenseVoice-Small-int8": {"status": "FAILED", "error": "missing weights"},
+                "Qwen3-ASR-0.6B-bf16": {"status": "FAILED", "error": "missing weights"},
+            }
+            with patch.object(p26, "CORPUS_DIR", tmp_path), patch.object(p26, "MANIFEST_PATH", tmp_path / "manifest.json"), patch.object(p26, "_dispatch_three_models", return_value=(skipped_models, ["SenseVoice failed", "Qwen3 failed"])):
+                rep2 = p26.evaluate_full_corpus()
+                self.assertFalse(rep2["ok"])
+                self.assertFalse(rep2["evaluationComplete"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ dist/
 
 # Local Python MLX engine runtime & downloaded weights (never commit to Git)
 local-engine/.venv/
+local-engine/.venv-*/
 local-engine/models/
 local-engine/__pycache__/
 **/__pycache__/
