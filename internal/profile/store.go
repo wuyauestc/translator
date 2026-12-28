@@ -418,7 +418,8 @@ func (s *Store) RecordPronunciationObservation(lang, issueType, word, tip, evide
 
 	for i := range s.data.PronunciationSkills {
 		sk := &s.data.PronunciationSkills[i]
-		if sk.Lang == lang && norm(sk.Skill) == key {
+		// Phase 2.5.2 P1-2: NEVER merge fresh verified evidence into an unreviewed SuspectLegacy record!
+		if sk.Lang == lang && !sk.SuspectLegacy && norm(sk.Skill) == key {
 			sk.Opportunities++
 			if isError {
 				sk.SuspectedErrors++

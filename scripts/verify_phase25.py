@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -130,22 +131,96 @@ def get_memory_pressure() -> str:
 def check_outbound_tcp(pids: list[int]) -> list[str]:
     if not pids:
         return []
-    pid_arg = ",".join(str(p) for p in pids)
+    # Also include any child processes of watched PIDs (e.g. Chrome renderer/network subprocesses)
+    all_pids = set(pids)
+    try:
+        pgrep_out = subprocess.run(
+            ["pgrep", "-P", ",".join(str(p) for p in pids)],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        for cp in pgrep_out:
+            if cp.isdigit():
+                all_pids.add(int(cp))
+    except Exception:
+        pass
+
+    pid_arg = ",".join(str(p) for p in sorted(all_pids))
     res = subprocess.run(["lsof", "-nP", "-a", "-p", pid_arg, "-iTCP"], capture_output=True, text=True)
     non_loopback = []
     for line in res.stdout.splitlines()[1:]:
         if "LISTEN" in line:
             continue
-        # Only inspect established / connecting sockets
         if "->" in line:
-            # Extract remote endpoint after ->
             remote = line.split("->", 1)[1].split()[0]
             if not (remote.startswith("127.0.0.1:") or remote.startswith("[::1]:") or remote.startswith("localhost:")):
                 non_loopback.append(line.strip())
     return non_loopback
 
 
-async def run_browser_cdp_checks(base_url: str) -> dict[str, Any]:
+class IndependentOutboundMonitor:
+    """
+    Runs in a dedicated OS thread (completely independent of asyncio & synchronous HTTP calls!)
+    from before Stage 1 until after Stage 4, recording per-stage sample counts and max sampling gap.
+    """
+
+    def __init__(self, base_pids: list[int], interval_sec: float = 0.25) -> None:
+        self.pids = set(base_pids)
+        self.interval_sec = interval_sec
+        self.stage = "init"
+        self.stage_samples: dict[str, int] = {}
+        self.total_samples = 0
+        self.max_gap_ms = 0.0
+        self.leaks: list[str] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def add_pid(self, pid: int) -> None:
+        with self._lock:
+            self.pids.add(pid)
+
+    def set_stage(self, name: str) -> None:
+        with self._lock:
+            self.stage = name
+            self.stage_samples.setdefault(name, 0)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> dict[str, Any]:
+        self._stop.set()
+        self._thread.join(timeout=3.0)
+        with self._lock:
+            return {
+                "totalSamples": self.total_samples,
+                "perStageSamples": dict(self.stage_samples),
+                "maxSampleGapMs": round(self.max_gap_ms, 1),
+                "nonLoopbackOutboundSockets": list(self.leaks),
+            }
+
+    def _run(self) -> None:
+        last_ts = time.perf_counter()
+        while not self._stop.is_set():
+            now = time.perf_counter()
+            if self.total_samples > 0:
+                gap_ms = (now - last_ts) * 1000.0
+                if gap_ms > self.max_gap_ms:
+                    self.max_gap_ms = gap_ms
+            last_ts = now
+            with self._lock:
+                cur_pids = list(self.pids)
+                cur_stage = self.stage
+            found = check_outbound_tcp(cur_pids)
+            with self._lock:
+                self.total_samples += 1
+                self.stage_samples[cur_stage] = self.stage_samples.get(cur_stage, 0) + 1
+                if found:
+                    self.leaks.extend(found)
+            self._stop.wait(self.interval_sec)
+
+
+async def run_browser_cdp_checks(base_url: str, net_monitor: IndependentOutboundMonitor | None = None) -> dict[str, Any]:
     """[BROWSER SIMULATED] Run real headless Chrome CDP tests against isolated EchoTalk instance."""
     if not os.path.exists(CHROME_BIN):
         return {"skipped": True, "reason": "Google Chrome not installed"}
@@ -158,6 +233,7 @@ async def run_browser_cdp_checks(base_url: str) -> dict[str, Any]:
             "--headless=new",
             "--disable-gpu",
             "--no-first-run",
+            "--disable-background-networking",
             f"--remote-debugging-port={cdp_port}",
             f"--user-data-dir={user_data}",
             "--window-size=1280,820",
@@ -166,6 +242,8 @@ async def run_browser_cdp_checks(base_url: str) -> dict[str, Any]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    if net_monitor is not None:
+        net_monitor.add_pid(chrome_proc.pid)
     try:
         ws_url = ""
         for _ in range(40):
@@ -503,13 +581,16 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
         ("ja_zh", "ja", "この料理、ちょっと 太咸了。", [("ja", "この料理、ちょっと"), ("zh", "太咸了")], "太咸了"),
         ("ja_zh", "ja", "駅まで 怎么走 ですか？", [("ja", "駅まで"), ("zh", "怎么走"), ("ja", "ですか")], "怎么走"),
         ("ja_zh", "ja", "昨日の会議、真的很累 だった。", [("ja", "昨日の会議"), ("zh", "真的很累"), ("ja", "だった")], "真的很累"),
-        # 6 Pure JA controls (including shared Japanese Kango 非常/一定/不要 — must NOT false-positive as Chinese!)
+        # 9 Pure JA controls (including shared Japanese Kango 非常/一定/不要 and -的/numeric 目的地/一点/社会的責任!)
         ("pure_ja", "ja", "図書館。", [("ja", "図書館")], ""),
         ("pure_ja", "ja", "東京大学。", [("ja", "東京大学")], ""),
         ("pure_ja", "ja", "今日は銀行で手続きをしました。", [("ja", "今日は銀行で手続きをしました")], ""),
         ("pure_ja", "ja", "非常に便利です。", [("ja", "非常に便利です")], ""),
         ("pure_ja", "ja", "一定の距離を保ってください。", [("ja", "一定の距離を保ってください")], ""),
         ("pure_ja", "ja", "不要な書類を捨てた。", [("ja", "不要な書類を捨てた")], ""),
+        ("pure_ja", "ja", "東京駅が目的地です。", [("ja", "東京駅が目的地です")], ""),
+        ("pure_ja", "ja", "質問が一点あります。", [("ja", "質問が一点あります")], ""),
+        ("pure_ja", "ja", "社会的責任を果たす。", [("ja", "社会的責任を果たす")], ""),
     ]
 
     results = []
@@ -518,6 +599,7 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
     ja_zh_exact = 0
     ja_zh_detected = 0
     pure_ja_fp = 0
+    pure_ja_nonempty = 0
 
     for group, target_lang, expected, parts, zh_key in cases:
         wav = synth_mixed_wav(parts, sr=16000)
@@ -544,8 +626,11 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
                 ja_zh_exact += 1
             if has_zh:
                 ja_zh_detected += 1
-        elif group == "pure_ja" and has_zh:
-            pure_ja_fp += 1
+        elif group == "pure_ja":
+            if len(heard.strip()) >= 2:
+                pure_ja_nonempty += 1
+            if has_zh:
+                pure_ja_fp += 1
 
         results.append({
             "group": group,
@@ -559,11 +644,15 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
         })
 
     return {
+        "enZhExactCount": en_zh_exact,
+        "jaZhExactCount": ja_zh_exact,
+        "pureJaFpCount": pure_ja_fp,
+        "pureJaNonEmptyCount": pure_ja_nonempty,
         "enZhExactTargetRetention": f"{en_zh_exact}/4 ({en_zh_exact * 25}%)",
         "enZhAnyBridgeDetected": f"{en_zh_detected}/4 ({en_zh_detected * 25}%)",
         "jaZhExactTargetRetention": f"{ja_zh_exact}/4 ({ja_zh_exact * 25}%)",
         "jaZhAnyBridgeDetected": f"{ja_zh_detected}/4 ({ja_zh_detected * 25}%)",
-        "pureJaFalsePositiveRate": f"{pure_ja_fp}/6 ({round(pure_ja_fp / 6 * 100, 1)}%)",
+        "pureJaFalsePositiveRate": f"{pure_ja_fp}/9 ({round(pure_ja_fp / 9 * 100, 1)}%)",
         "cases": results,
     }
 
@@ -611,9 +700,16 @@ async def main() -> int:
         c_save, _, _ = http_json(f"{base_url}/api/settings", method="POST", body=cfg)
         assert c_save == 200
 
+        # Start dedicated OS-thread TCP outbound monitor BEFORE Stage 1 (covers Go + Python + Chrome & child PIDs!)
+        py_pids_out = subprocess.run(["lsof", "-ti", ":3891"], capture_output=True, text=True).stdout.split()
+        base_pids = [go_proc.pid] + [int(p) for p in py_pids_out if p.isdigit()]
+        net_monitor = IndependentOutboundMonitor(base_pids, interval_sec=0.25)
+        net_monitor.set_stage("stage1_browser_cdp")
+        net_monitor.start()
+
         # 1. [BROWSER SIMULATED] Blank profile double-save + Incremental quiz + Multi-tab offline + Offline TTS guard
         print("\n[1/4] Running Headless Chrome CDP Tests (blank drill x2 + incremental quiz + 2-tab offline + TTS guard)...")
-        browser_res = await run_browser_cdp_checks(base_url)
+        browser_res = await run_browser_cdp_checks(base_url, net_monitor=net_monitor)
         print(json.dumps(browser_res, ensure_ascii=False, indent=2))
         if not browser_res.get("skipped"):
             assert browser_res["drillBlankSaveTwice"]["skillsCount"] == 0, "FAILED: Blank drill polluted profile!"
@@ -625,25 +721,8 @@ async def main() -> int:
             assert browser_res["offlineBrowserTTSGuard"]["spokenCount"] == 0, "FAILED: Non-local browser voice was invoked under OfflineStrict!"
             assert browser_res["offlineBrowserTTSGuard"]["out"].get("blockedOffline") is True
 
-        # Start continuous background TCP outbound monitor across the entire offline benchmark!
-        py_pids_out = subprocess.run(["lsof", "-ti", ":3891"], capture_output=True, text=True).stdout.split()
-        pids = [go_proc.pid] + [int(p) for p in py_pids_out if p.isdigit()]
-        monitored_leaks: list[str] = []
-        monitor_stop = False
-
-        async def continuous_tcp_monitor():
-            samples = 0
-            while not monitor_stop:
-                leaks = check_outbound_tcp(pids)
-                if leaks:
-                    monitored_leaks.extend(leaks)
-                samples += 1
-                await asyncio.sleep(0.5)
-            return samples
-
-        monitor_task = asyncio.create_task(continuous_tcp_monitor())
-
         # 2. [REAL M5 HARDWARE] Strict Offline Anti-Leakage + Cross-Drill Binding + Free-Turn Evidence Gate + Truthful TTS
+        net_monitor.set_stage("stage2_offline_and_evidence")
         print("\n[2/4] Running Strict Offline Anti-Leakage, Cross-Drill Binding, Free-Turn Evidence Gate & Continuous TCP Audit...")
         c_gem, _, _ = http_json(f"{base_url}/api/models/gemini", method="POST", body={"apiKey": "fake"})
         assert c_gem == 403, f"Expected 403 on /api/models/gemini, got {c_gem}"
@@ -737,19 +816,24 @@ async def main() -> int:
         assert c_en == 200 and len(b_en) > 1000 and tts_src_en == "local-kokoro", f"Unexpected EN TTS: {c_en} {tts_src_en}"
         assert c_ja == 200 and len(b_ja) > 1000 and tts_src_ja == "local-macos-say", f"Unexpected JA TTS: {c_ja} {tts_src_ja}"
 
-        # 3. [REAL M5 HARDWARE] Independent 14-Sentence Code-Switch & Japanese Kango Benchmark
-        print("\n[3/4] Running Independent 14-Sentence EN+ZH / JA+ZH / 6 Pure-JA (incl. Kango) Benchmark on M5 mlx-whisper...")
+        # 3. [REAL M5 HARDWARE] Independent 17-Sentence Code-Switch & Japanese Kango Benchmark
+        net_monitor.set_stage("stage3_asr_benchmark")
+        print("\n[3/4] Running Independent 17-Sentence EN+ZH / JA+ZH / 9 Pure-JA (incl. Kango & -的) Benchmark on M5 mlx-whisper...")
         bench_res = run_independent_11_sentence_benchmark()
         print(json.dumps(bench_res, ensure_ascii=False, indent=2))
-        assert bench_res["pureJaFalsePositiveRate"].startswith("0/6"), f"Pure JA Kango false positive! {bench_res['pureJaFalsePositiveRate']}"
+        assert bench_res["pureJaFpCount"] == 0, f"Pure JA Kango false positive! {bench_res['pureJaFalsePositiveRate']}"
+        # Minimum non-zero ASR retention assertions so empty/broken ASR outputs IMMEDIATELY FAIL!
+        assert bench_res["pureJaNonEmptyCount"] == 9, f"Empty ASR output on pure JA controls: {bench_res['pureJaNonEmptyCount']}/9"
+        assert bench_res["enZhExactCount"] >= 2, f"EN+ZH exact target retention fell below minimum floor (2/4): {bench_res['enZhExactTargetRetention']}"
+        assert bench_res["jaZhExactCount"] >= 1, f"JA+ZH exact target retention fell below baseline floor (1/4): {bench_res['jaZhExactTargetRetention']}"
 
         # 4. [REAL M5 HARDWARE] Live WS T0->T6 Latency (PTT + Hands-Free) + Barge-In + 4K Token Cap + Memory/Swap
+        net_monitor.set_stage("stage4_live_ws")
         print("\n[4/4] Running Live WS T0->T6 Latency, Barge-In & 4096-Token Budget Benchmark on M5...")
         live_res = await run_live_ws_benchmarks(iso_port)
         assert live_res["tokenBudgetPassed"], f"4096-token cap failed: {live_res['hugeInputPromptTokens']}"
 
-        monitor_stop = True
-        tcp_samples = await monitor_task
+        net_stats = net_monitor.stop()
         offline_summary = {
             "geminiModelsBlocked403": c_gem == 403,
             "nonLoopbackUrlBlocked400": c_bad == 400,
@@ -759,12 +843,11 @@ async def main() -> int:
             "testEngineForcedLocal": test_res.get("engineUsed"),
             "enTtsBackendHeader": tts_src_en,
             "jaTtsBackendHeader": tts_src_ja,
-            "continuousTcpMonitorSamples": tcp_samples,
-            "nonLoopbackOutboundSockets": monitored_leaks,
+            "outboundMonitor": net_stats,
         }
         print("\n[Offline & Evidence Summary]")
         print(json.dumps(offline_summary, ensure_ascii=False, indent=2))
-        assert monitored_leaks == [], f"Detected non-loopback outbound sockets during run: {monitored_leaks}"
+        assert net_stats["nonLoopbackOutboundSockets"] == [], f"Detected non-loopback outbound sockets during run: {net_stats['nonLoopbackOutboundSockets']}"
 
         _, _, health_after = http_json(f"{LOCAL_ENGINE_URL}/health")
         swap_after = get_swap_mb()

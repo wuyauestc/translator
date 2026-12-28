@@ -389,18 +389,15 @@ JA_DISTINCT_KANJI = set(
     "図駅広転読売黒払歩戻辺経験薬楽雑銭満両遅帰桜応価仏営栄仮抜拡対観関気県権検語説話銀続電車書買東館時間開見長実発運動変総結記録評確決選択"
 )
 
-# General Mandarin Chinese grammatical/colloquial patterns that DO NOT occur in Japanese Kango!
-# (Excludes shared Sino-Japanese Kango like 非常/一定/不要/特別/比較 so pure Japanese has 0% false positives.)
+# Conservative high-precision Mandarin spoken cues (excludes ALL Japanese Kango, numeric counters like 一点, and `-的` compounds like 目的地/社会的責任).
+# True JA+ZH intra-sentential code-switching is addressed via acoustic dual-hypothesis ASR (Phase 2.6), NEVER brittle regex whack-a-mole!
 RE_ZH_GRAMMAR = re.compile(
     r"(?:那个|这个|怎么|什么|为什么|哪个|哪里|哪儿|"
     r"我要|我想|我是|我在|我有|我去|我来|我们|你们|他们|她们|"
-    r"没有|不是|不会|不能|不想|不知道|就是|还是|或者|"
-    r"但是|可是|而且|然后|一下|一点|一起|刚才|"
+    r"没有|不是|不会|不能|不想|不知道|"
     r"真的|很[\u4E00-\u9FFF]|太[\u4E00-\u9FFF]{1,3}了|不[\u4E00-\u9FFF]了|"
     r"[\u4E00-\u9FFF]+(?:吗|呢|吧|啊|呀)$)"
 )
-# Mandarin particle `的` (excluding Japanese Sino-compound suffixes 的な/的に/的です/的だ/目的/的中)
-RE_ZH_DE = re.compile(r"(?:我|你|他|她|真|好|很|太|大|小|新|旧)的|的(?![なにだで目中場])[\u4E00-\u9FFF]")
 
 
 def strip_think_tags(text: str) -> str:
@@ -421,8 +418,6 @@ def has_mandarin_lexical_evidence(text: str) -> bool:
     if any(ch in SC_ONLY_CHARS for ch in text):
         return True
     if RE_ZH_GRAMMAR.search(text):
-        return True
-    if RE_ZH_DE.search(text):
         return True
     return False
 
@@ -755,6 +750,7 @@ async def ws_local_live(ws: WebSocket):
     tts_voice_ja = "jf_alpha"
 
     # Full history kept in memory; STRICTLY trimmed to <= 4096 tokens by real tokenizer on every turn!
+    session_id = f"ls_{int(time.time() * 1000)}_{os.urandom(2).hex()}"
     conv_history: list[dict[str, str]] = []
     audio_buf = bytearray()
     active_task: asyncio.Task | None = None
@@ -925,6 +921,7 @@ async def ws_local_live(ws: WebSocket):
                 await send_json({
                     "type": "ready",
                     "provider": "local",
+                    "sessionId": session_id,
                     "model": llm_model.split("/")[-1],
                     "inputSampleRate": 16000,
                     "outputSampleRate": 24000,
@@ -960,7 +957,7 @@ async def ws_local_live(ws: WebSocket):
                     continue
                 await send_json({"type": "user_transcript", "text": heard, "delta": False})
                 turn_seq += 1
-                active_turn_id = f"lt_{turn_seq}"
+                active_turn_id = f"{session_id}_t{turn_seq}"
                 active_cancel = threading.Event()
                 active_task = asyncio.create_task(
                     run_spoken_reply(active_turn_id, heard, active_cancel, t1_srv, t2_srv, client_t0, client_t1, mode_name)
@@ -973,7 +970,7 @@ async def ws_local_live(ws: WebSocket):
                 t_now = time.perf_counter()
                 await cancel_active_turn(notify=False)
                 turn_seq += 1
-                active_turn_id = f"lt_{turn_seq}"
+                active_turn_id = f"{session_id}_t{turn_seq}"
                 active_cancel = threading.Event()
                 active_task = asyncio.create_task(
                     run_spoken_reply(active_turn_id, txt, active_cancel, t_now, t_now, msg.get("t0Ms"), msg.get("t1Ms"), "text")

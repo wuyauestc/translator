@@ -91,6 +91,10 @@ class ServerUtilsTest(unittest.TestCase):
             "非常に便利です。",
             "一定の距離を保ってください。",
             "不要な書類を捨てた。",
+            # Phase 2.5.2 '-的' & numeric Kango controls
+            "東京駅が目的地です。",
+            "質問が一点あります。",
+            "社会的責任を果たす。",
         ]
         for text in controls:
             spans = split_and_classify_utterance(text, 2.0, "ja")

@@ -223,5 +223,26 @@ func TestPhase251MultiTabOfflineCrossDrillAndClaimEvidence(t *testing.T) {
 	if profStore.BuildCompactMemoryPrompt("en") != "" {
 		t.Fatalf("P0-3 FAILED: unverified phoneme issue leaked into mentor memory: %s", profStore.BuildCompactMemoryPrompt("en"))
 	}
+
+	// --- Phase 2.5.2: GET /api/settings?redact=1 MUST strip API keys while preserving liveReady ---
+	cKey := cfgStore.Get()
+	cKey.Gemini.APIKey = "SUPER_SECRET_TEST_KEY_123"
+	_, _ = cfgStore.SaveGuarded(cKey, false)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings?redact=1", nil))
+	if rec.Code != 200 || strings.Contains(rec.Body.String(), "SUPER_SECRET_TEST_KEY_123") {
+		t.Fatalf("redact=1 leaked API key: %s", rec.Body.String())
+	}
+
+	// --- Phase 2.5.2: VerifyShadowContentMatch strict check ('think' vs 'sink' & '') ---
+	if st, _ := coach.VerifyShadowContentMatch("en", "think", "sink"); st != "mismatch" {
+		t.Fatalf("expected 'think' vs 'sink' to be mismatch, got %s", st)
+	}
+	if st, _ := coach.VerifyShadowContentMatch("en", "think", ""); st != "insufficient_evidence" {
+		t.Fatalf("expected empty heard to be insufficient_evidence, got %s", st)
+	}
+	if st, _ := coach.VerifyShadowContentMatch("en", "think", "Think!"); st != "matched" {
+		t.Fatalf("expected 'think' vs 'Think!' to match, got %s", st)
+	}
 }
 

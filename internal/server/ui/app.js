@@ -29,35 +29,69 @@
   let liveT7Ms = 0; // estimated actual WebAudio speaker output start (T6 + buffer + baseLatency/outputLatency)
   let liveCurrentTurnMode = 'ptt';
   let liveAwaitingFirstAudio = false;
+  let liveSessionSeq = 0; // unique monotonic counter per WebSocket connection isolating turnIds & dropping late packets
   let liveActiveTurnId = '';
   const liveCancelledTurnIds = new Set();
 
-  // Multi-tab settings & OfflineStrict synchronization channel
+  // Purge any legacy sync cache from older versions so NO API key ever persists in browser localStorage!
+  try { localStorage.removeItem('echotalk_settings_sync_evt'); } catch (_) {}
+
+  // Multi-tab privacy & revision synchronization (NEVER broadcasts or stores API keys or full settings!)
   const settingsSyncChannel = ('BroadcastChannel' in window) ? new BroadcastChannel('echotalk_settings_sync') : null;
-  function broadcastSettingsSync(nextSettings, nextLiveReady) {
-    const payload = { settings: nextSettings, liveReady: Boolean(nextLiveReady), ts: Date.now() };
-    try { settingsSyncChannel?.postMessage(payload); } catch (_) {}
-    try { localStorage.setItem('echotalk_settings_sync_evt', JSON.stringify(payload)); } catch (_) {}
+  function broadcastSettingsSync(nextSettings) {
+    const signal = {
+      revision: nextSettings?.revision || 1,
+      offlineStrict: Boolean(nextSettings?.offlineStrict),
+      engine: nextSettings?.engine || 'auto',
+      ts: Date.now()
+    };
+    try { settingsSyncChannel?.postMessage(signal); } catch (_) {}
+    try { localStorage.setItem('echotalk_privacy_sync', JSON.stringify(signal)); } catch (_) {}
   }
 
-  function applyRemoteSettingsSync(payload) {
-    if (!payload || !payload.settings) return;
-    if (settings && payload.settings.revision && settings.revision && payload.settings.revision < settings.revision) return;
-    const becameOffline = !isOfflineStrictActive() && Boolean(payload.settings.offlineStrict || payload.settings.engine === 'local');
-    liveReady = Boolean(payload.liveReady);
-    populateSettings(payload.settings);
-    renderScenarios();
-    updateModeBanner();
-    if (becameOffline) {
-      teardownActiveCloudOrBrowserAudio();
-      toast('🛡 另一个标签页已开启严格纯离线模式，本页已同步离线保护并断开云端连接');
-    }
+  async function applyRemoteSettingsSync(signal) {
+    if (!signal || typeof signal !== 'object') return;
+    if (settings && signal.revision && settings.revision && signal.revision <= settings.revision) return;
+    try {
+      // Pull redacted settings from server (API keys stripped on wire, preserved in local form inputs)
+      const res = await api('/api/settings?redact=1');
+      if (!res.settings) return;
+      const incoming = res.settings;
+      const becameOffline = !isOfflineStrictActive() && Boolean(incoming.offlineStrict || incoming.engine === 'local');
+
+      // Preserve existing in-memory key strings so Settings tab inputs aren't wiped by redacted sync
+      const merged = {
+        ...incoming,
+        gemini: { ...incoming.gemini, apiKey: settings?.gemini?.apiKey || '' },
+        openai: { ...incoming.openai, apiKey: settings?.openai?.apiKey || '' },
+        deepseek: { ...incoming.deepseek, apiKey: settings?.deepseek?.apiKey || '' }
+      };
+
+      // Phase 2.5.2 P0-1: Keep call `mode` per-tab whenever this tab has an active voice session!
+      // NEVER hide the End Call UI while a microphone or Live WebSocket is active!
+      const preserveLocalCallMode = (isLiveConnected || isRecordingTurn) && !becameOffline;
+      const localModeSnapshot = mode;
+
+      liveReady = Boolean(res.liveReady);
+      populateSettings(merged);
+      if (preserveLocalCallMode) {
+        mode = localModeSnapshot;
+        settings.mode = localModeSnapshot;
+        document.querySelectorAll('#mode-pills .mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+      }
+      renderScenarios();
+      updateModeBanner();
+      if (becameOffline) {
+        teardownActiveCloudOrBrowserAudio();
+        toast('🛡 另一个标签页已开启严格纯离线模式，本页已同步离线保护并断开云端连接');
+      }
+    } catch (_) {}
   }
   if (settingsSyncChannel) {
-    settingsSyncChannel.onmessage = (ev) => applyRemoteSettingsSync(ev.data);
+    settingsSyncChannel.onmessage = (ev) => { applyRemoteSettingsSync(ev.data); };
   }
   window.addEventListener('storage', (ev) => {
-    if (ev.key === 'echotalk_settings_sync_evt' && ev.newValue) {
+    if (ev.key === 'echotalk_privacy_sync' && ev.newValue) {
       try { applyRemoteSettingsSync(JSON.parse(ev.newValue)); } catch (_) {}
     }
   });
@@ -73,6 +107,10 @@
   function teardownActiveCloudOrBrowserAudio() {
     stopLiveSession();
     stopTTS();
+    abortActiveDrillRecording();
+    if ($('shadow-modal') && !$('shadow-modal').hidden) {
+      closeShadowModal();
+    }
     if (recognition) {
       try { recognition.stop(); } catch (_) {}
       recognition = null;
@@ -277,6 +315,11 @@
   }
 
   function updateModeBanner() {
+    // Hard safety invariant (P0-1): NEVER display non-live UI while a Live call / mic is still active!
+    if (mode !== 'live' && isLiveConnected) {
+      stopLiveSession();
+      return;
+    }
     syncOfflinePillUI();
     const banner = $('mode-hint-banner');
     banner.classList.toggle('live-active', isLiveConnected);
@@ -1142,6 +1185,10 @@
     });
 
     $('orb-title').textContent = '正在建立实时语音连接…';
+    const mySessionSeq = ++liveSessionSeq;
+    liveCancelledTurnIds.clear();
+    liveActiveTurnId = '';
+    const scopeTurnId = (tid) => tid ? `${mySessionSeq}:${tid}` : '';
     const ws = new WebSocket(`${wsProto}//${location.host}/ws/live?${qs.toString()}`);
     liveWS = ws;
     liveUserTextAcc = '';
@@ -1162,6 +1209,7 @@
     livePlayer.onPlayingChange = (playing) => { liveAiSpeaking = playing; };
 
     ws.onmessage = async (ev) => {
+      if (mySessionSeq !== liveSessionSeq || liveWS !== ws) return;
       const msg = JSON.parse(ev.data);
       if (msg.type === 'ready') {
         isLiveConnected = true;
@@ -1322,8 +1370,9 @@
           stopLiveSession();
         }
       } else if (msg.type === 'audio_delta') {
-        if (msg.turnId && liveCancelledTurnIds.has(msg.turnId)) return;
-        if (msg.turnId) liveActiveTurnId = msg.turnId;
+        const stid = scopeTurnId(msg.turnId);
+        if (stid && liveCancelledTurnIds.has(stid)) return;
+        if (stid) liveActiveTurnId = stid;
         const firstPacket = liveAwaitingFirstAudio;
         if (firstPacket) {
           liveT6Ms = performance.now();
@@ -1334,7 +1383,8 @@
           liveT7Ms = Number((liveT6Ms + (playMeta?.outputDelayMs || 0)).toFixed(1));
         }
       } else if (msg.type === 'metrics') {
-        if (msg.turnId && liveCancelledTurnIds.has(msg.turnId)) return;
+        const stid = scopeTurnId(msg.turnId);
+        if (stid && liveCancelledTurnIds.has(stid)) return;
         const entry = {
           ...msg,
           t0Ms: liveT0Ms,
@@ -1350,7 +1400,8 @@
         window.__echoLiveMetrics.push(entry);
       } else if (msg.type === 'interrupted') {
         const tInt = performance.now();
-        if (msg.interruptedTurnId) liveCancelledTurnIds.add(msg.interruptedTurnId);
+        const stid = scopeTurnId(msg.interruptedTurnId);
+        if (stid) liveCancelledTurnIds.add(stid);
         else if (liveActiveTurnId) liveCancelledTurnIds.add(liveActiveTurnId);
         livePlayer.interrupt();
         window.__echoBargeInEvents.push({
@@ -1380,8 +1431,9 @@
         $('live-interim').hidden = false;
         $('live-interim').textContent = `你：${clean}`;
       } else if (msg.type === 'ai_transcript') {
-        if (msg.turnId && liveCancelledTurnIds.has(msg.turnId)) return;
-        if (msg.turnId) liveActiveTurnId = msg.turnId;
+        const stid = scopeTurnId(msg.turnId);
+        if (stid && liveCancelledTurnIds.has(stid)) return;
+        if (stid) liveActiveTurnId = stid;
         // Keep liveUserBubbleEl intact so any trailing inputTranscription fragments still merge into the user bubble BEFORE this AI reply!
         liveTurnHasAiReply = true;
         $('live-interim').hidden = true;
@@ -1398,6 +1450,7 @@
         const completedAi = liveAiBubbleEl;
         liveAiBubbleEl = null;
         liveAiTextAcc = '';
+        liveActiveTurnId = '';
         if (!liveSpeechActive) {
           liveTurnUserFinalized = true;
         }
@@ -1486,6 +1539,9 @@
   }
 
   function stopLiveSession() {
+    liveSessionSeq++;
+    liveCancelledTurnIds.clear();
+    liveActiveTurnId = '';
     isLiveConnected = false;
     $('btn-voice-main').classList.remove('live-on', 'ptt-active');
     $('orb-icon').textContent = '🎙';
@@ -1560,7 +1616,13 @@
       const r = res.result;
       const headLabel = r.score > 0
         ? `${r.passed ? '🎉 跟读通关' : '💪 继续打磨'} · ${r.score} 分`
-        : (r.passed ? '✅ 声学节拍达标' : (r.evidenceLevel === 'L3' ? '🔍 请对照 F0 曲线微调' : '🎧 已录下原声（L1）'));
+        : (r.passed ? '✅ 内容与声学节拍达标' : (r.contentStatus === 'mismatch' ? '❌ 朗读内容不一致' : (r.evidenceLevel === 'L3' ? '🔍 请对照曲线与内容微调' : '🎧 已录下原声（L1）')));
+      const dimHtml = (r.contentStatus || r.prosodyStatus || r.phonemeStatus) ? `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;">
+          <span class="evidence-pill ${r.contentStatus === 'matched' ? 'l3' : 'l0'}">内容一致性：${r.contentStatus === 'matched' ? '✅ 匹配' : (r.contentStatus === 'mismatch' ? `❌ 识别为「${esc(r.heardAs || '')}」` : '⚠ 未识别清')}</span>
+          <span class="evidence-pill ${r.prosodyStatus === 'clear' ? 'l3' : (r.prosodyStatus === 'review_suggested' ? 'l2' : 'l0')}">音高与节奏：${r.prosodyStatus === 'clear' ? '✅ 未见明显异常' : (r.prosodyStatus === 'review_suggested' ? '🔍 建议复听' : '⚠ 证据不足')}</span>
+          <span class="evidence-pill l0">专项音素：暂未评测</span>
+        </div>` : '';
       out.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <strong style="font-size:16px;color:${r.passed ? 'var(--green)' : 'var(--amber)'};">${headLabel}</strong>
@@ -1570,6 +1632,7 @@
           </div>
         </div>
         ${r.evidenceLabel ? `<div class="muted">${esc(r.evidenceLabel)}</div>` : ''}
+        ${dimHtml}
         ${renderAcousticBlockHTML(r.acoustic, 'sh-f0-canvas')}
         <div style="font-size:13px;">${esc(r.feedback)}</div>
         ${(r.issues || []).map((it) => `
@@ -2214,6 +2277,10 @@
     stage.querySelector('#dr-record-btn')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
       if (!drillRecording) {
+        // Phase 2.5.2 P1-1: Starting a new take on the SAME word immediately invalidates any in-flight earlier analysis!
+        drillContextSeq++;
+        resetDrillSpeakingState(drill);
+        if ($('dr-speaking-state-pill')) $('dr-speaking-state-pill').innerHTML = formatDrillSpeakingBadge();
         stopTTS();
         try {
           await drillMic.start({ targetSampleRate: 16000 });

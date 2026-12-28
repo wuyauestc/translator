@@ -157,5 +157,18 @@ func TestIncrementalListeningQuizAndPersistentLegacyConfirm(t *testing.T) {
 	if skAfter.SuspectLegacy || !skAfter.LegacyReviewed {
 		t.Fatalf("confirmed legacy record reverted to SuspectLegacy after restart: %+v", skAfter)
 	}
+
+	// 3. Unreviewed legacy error MUST NOT revive into mentor memory when practicing same skill cleanly!
+	dir2 := t.TempDir()
+	stL1, _ := NewStore(dir2)
+	stL1.RecordPronunciationObservation("ja", "日语长短音拍长", "おばあさん", "old alpha bug", "L3", "", true)
+	stL2, _ := NewStore(dir2) // reload -> flagged SuspectLegacy=true
+	if !stL2.Snapshot().PronunciationSkills[0].SuspectLegacy {
+		t.Fatalf("expected legacy item to be SuspectLegacy on load")
+	}
+	stL2.RecordVerifiedSpeakingDrill("ja", "日语长短音拍长", "おばあさん", "eval_clean_1", "clear")
+	if mem := stL2.BuildCompactMemoryPrompt("ja"); mem != "" {
+		t.Fatalf("unreviewed legacy error leaked back into mentor memory after clean practice: %s", mem)
+	}
 }
 

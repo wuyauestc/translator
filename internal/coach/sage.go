@@ -191,12 +191,30 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 				verifiedAudioTurns++
 			}
 		}
-		transcriptBuf.WriteString(fmt.Sprintf("%s: %s\n", role, strings.TrimSpace(t.Text)))
+		evTag := t.EvidenceLevel
+		if evTag == "" {
+			if t.Score > 0 {
+				evTag = "L2"
+			} else {
+				evTag = "L0"
+			}
+		}
+		if role == "Learner" {
+			if evTag == "L2" || evTag == "L3" || evTag == "L4" {
+				transcriptBuf.WriteString(fmt.Sprintf("%s [%s VERIFIED AUDIO]: %s\n", role, evTag, strings.TrimSpace(t.Text)))
+			} else {
+				transcriptBuf.WriteString(fmt.Sprintf("%s [%s TEXT/ASR ONLY - DO NOT CRITIQUE PRONUNCIATION OF THIS TURN]: %s\n", role, evTag, strings.TrimSpace(t.Text)))
+			}
+		} else {
+			transcriptBuf.WriteString(fmt.Sprintf("%s: %s\n", role, strings.TrimSpace(t.Text)))
+		}
 		if t.Score > 0 {
 			transcriptBuf.WriteString(fmt.Sprintf("  [pronunciationScore=%d]\n", t.Score))
 		}
 		for _, iss := range t.Issues {
-			transcriptBuf.WriteString(fmt.Sprintf("  [issue: %s (%s) -> %s]\n", iss.Word, iss.IssueType, iss.Tip))
+			if iss.EvidenceLevel == "" || iss.EvidenceLevel == "L2" || iss.EvidenceLevel == "L3" || iss.EvidenceLevel == "L4" {
+				transcriptBuf.WriteString(fmt.Sprintf("  [verifiedAudioIssue: %s (%s) -> %s]\n", iss.Word, iss.IssueType, iss.Tip))
+			}
 		}
 		for _, cs := range t.CodeSwitchFixes {
 			transcriptBuf.WriteString(fmt.Sprintf("  [codeSwitch: %s -> %s]\n", cs.Chinese, cs.Target))

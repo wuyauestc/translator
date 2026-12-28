@@ -173,6 +173,9 @@ type ShadowResponse struct {
 	AudioAnalyzed bool                 `json:"audioAnalyzed"`
 	EvidenceLevel string               `json:"evidenceLevel"`
 	EvidenceLabel string               `json:"evidenceLabel"`
+	ContentStatus string               `json:"contentStatus,omitempty"` // matched | mismatch | insufficient_evidence
+	ProsodyStatus string               `json:"prosodyStatus,omitempty"` // clear | review_suggested | insufficient_evidence
+	PhonemeStatus string               `json:"phonemeStatus,omitempty"` // not_evaluated | evaluated
 	HeardAs       string               `json:"heardAs"`
 	Feedback      string               `json:"feedback"`
 	Issues        []PronunciationIssue `json:"issues"`
@@ -835,43 +838,110 @@ Return STRICTLY valid JSON:
 	}, nil
 }
 
+var (
+	reEnWordTokens = regexp.MustCompile(`[a-z0-9']+`)
+	reJaStripPunct = regexp.MustCompile(`[\s。、，,！？!?「」『』（）()・…\-\.~〜]+`)
+)
+
+func editDistanceStrings(a, b []string) int {
+	m, n := len(a), len(b)
+	dp := make([]int, n+1)
+	for j := 0; j <= n; j++ {
+		dp[j] = j
+	}
+	for i := 1; i <= m; i++ {
+		prev := dp[0]
+		dp[0] = i
+		for j := 1; j <= n; j++ {
+			tmp := dp[j]
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			dp[j] = min(dp[j]+1, min(dp[j-1]+1, prev+cost))
+			prev = tmp
+		}
+	}
+	return dp[n]
+}
+
+func editDistanceRunes(a, b []rune) int {
+	m, n := len(a), len(b)
+	dp := make([]int, n+1)
+	for j := 0; j <= n; j++ {
+		dp[j] = j
+	}
+	for i := 1; i <= m; i++ {
+		prev := dp[0]
+		dp[0] = i
+		for j := 1; j <= n; j++ {
+			tmp := dp[j]
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			dp[j] = min(dp[j]+1, min(dp[j-1]+1, prev+cost))
+			prev = tmp
+		}
+	}
+	return dp[n]
+}
+
+// VerifyShadowContentMatch strictly verifies whether the recognized transcript matches the target shadowing text.
+// - Empty transcript -> ("insufficient_evidence", 0) (NEVER passes!)
+// - Short English (<=3 words, e.g. "think" vs "sink") -> requires 100% exact word match!
+// - Longer English (>=4 words) -> requires word-level Levenshtein similarity >= 85%!
+// - Short Japanese (<=5 runes, e.g. "おばあさん" vs "おばさん") -> requires 100% exact rune match!
+func VerifyShadowContentMatch(lang, target, heard string) (string, int) {
+	tRaw := strings.TrimSpace(target)
+	hRaw := strings.TrimSpace(heard)
+	if tRaw == "" || hRaw == "" {
+		return "insufficient_evidence", 0
+	}
+	if lang == "ja" || hasKana(tRaw) {
+		tRunes := []rune(strings.ToLower(reJaStripPunct.ReplaceAllString(tRaw, "")))
+		hRunes := []rune(strings.ToLower(reJaStripPunct.ReplaceAllString(hRaw, "")))
+		if len(tRunes) == 0 || len(hRunes) == 0 {
+			return "insufficient_evidence", 0
+		}
+		dist := editDistanceRunes(tRunes, hRunes)
+		denom := max(len(tRunes), len(hRunes))
+		sim := int(float64(denom-dist) / float64(denom) * 100)
+		if len(tRunes) <= 5 {
+			if dist == 0 {
+				return "matched", 100
+			}
+			return "mismatch", sim
+		}
+		if sim >= 85 {
+			return "matched", sim
+		}
+		return "mismatch", sim
+	}
+
+	tWords := reEnWordTokens.FindAllString(strings.ToLower(tRaw), -1)
+	hWords := reEnWordTokens.FindAllString(strings.ToLower(hRaw), -1)
+	if len(tWords) == 0 || len(hWords) == 0 {
+		return "insufficient_evidence", 0
+	}
+	dist := editDistanceStrings(tWords, hWords)
+	denom := max(len(tWords), len(hWords))
+	sim := int(float64(denom-dist) / float64(denom) * 100)
+	if len(tWords) <= 3 {
+		if dist == 0 {
+			return "matched", 100
+		}
+		return "mismatch", sim
+	}
+	if sim >= 85 {
+		return "matched", sim
+	}
+	return "mismatch", sim
+}
+
 func simpleSimilarityScore(ref, got string) int {
-	a := strings.ToLower(strings.TrimSpace(ref))
-	b := strings.ToLower(strings.TrimSpace(got))
-	if a == "" || b == "" {
-		return 75
-	}
-	if a == b {
-		return 95
-	}
-	refSet := map[rune]int{}
-	for _, r := range a {
-		if r != ' ' {
-			refSet[r]++
-		}
-	}
-	match, total := 0, 0
-	for _, r := range b {
-		if r == ' ' {
-			continue
-		}
-		total++
-		if refSet[r] > 0 {
-			refSet[r]--
-			match++
-		}
-	}
-	if total == 0 {
-		return 70
-	}
-	score := 50 + int(float64(match)/float64(max(len([]rune(a)), total))*48)
-	if score > 96 {
-		score = 96
-	}
-	if score < 55 {
-		score = 55
-	}
-	return score
+	_, sim := VerifyShadowContentMatch("en", ref, got)
+	return sim
 }
 
 var (

@@ -391,21 +391,33 @@ func (a *Analyzer) evaluateShadowingLocal(ctx context.Context, req ShadowRequest
 		heard = strings.TrimSpace(asrResp.VerbatimTranscript)
 	}
 
-	contentMatch := heard == "" || simpleSimilarityScore(req.TargetSentence, heard) >= 68
-	passed := rep.Verdict == "clear" && rep.Quality.OK && contentMatch
+	contentStatus, _ := VerifyShadowContentMatch(req.TargetLang, req.TargetSentence, heard)
+	prosodyStatus := rep.Verdict
+	if !rep.Quality.OK {
+		prosodyStatus = "insufficient_evidence"
+	}
+	phonemeStatus := "not_evaluated"
+	passed := contentStatus == "matched" && prosodyStatus == "clear" && rep.Quality.OK
+
 	fb := "已完成本地 Praat 声学曲线（F0 走势 + 时长）对比。"
 	if len(rep.Observations) > 0 {
 		fb = strings.Join(rep.Observations, " ")
 	}
-	if !contentMatch {
-		fb = fmt.Sprintf("识别到的内容「%s」与目标句差异较大，暂不判定通过。", heard) + " " + fb
+	switch contentStatus {
+	case "insufficient_evidence":
+		fb = "朗读内容未能清晰识别（证据不足），暂不判定跟读通过。" + " " + fb
+	case "mismatch":
+		fb = fmt.Sprintf("朗读内容一致性未通过：识别为「%s」，与目标「%s」不一致（音高与节奏仅作参考，目标音素暂未自动评测）。", heard, req.TargetSentence) + " " + fb
 	}
 	return ShadowResponse{
-		Score:         0, // Honest L3 evidence: show objective acoustic curves & 3-state verdict rather than uncalibrated %
+		Score:         0, // Honest L3 evidence: show objective acoustic curves & 3-dimension status rather than uncalibrated %
 		Passed:        passed,
 		AudioAnalyzed: true,
 		EvidenceLevel: "L3",
-		EvidenceLabel: "L3 本地 Praat F0/时长声学实测",
+		EvidenceLabel: "L3 本地声学韵律 + L1 内容一致性核验（音素暂未自动评测）",
+		ContentStatus: contentStatus,
+		ProsodyStatus: prosodyStatus,
+		PhonemeStatus: phonemeStatus,
 		HeardAs:       heard,
 		Feedback:      fb,
 		Issues:        []PronunciationIssue{},

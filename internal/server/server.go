@@ -150,12 +150,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		cfg := s.cfgStore.Get()
 		localReady := cfg.OfflineStrict || cfg.Engine == "local"
+		ready := localReady || strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != ""
+		if r.URL.Query().Get("redact") == "1" {
+			cfg.Gemini.APIKey = ""
+			cfg.OpenAI.APIKey = ""
+			cfg.DeepSeek.APIKey = ""
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
 			"settings":      cfg,
 			"dataDir":       s.cfgStore.DataDir(),
 			"detectedProxy": platform.DetectSystemProxy(),
-			"liveReady":     localReady || strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != "",
+			"liveReady":     ready,
 		})
 	case http.MethodPost, http.MethodPut:
 		var rawBody map[string]any
