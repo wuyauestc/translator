@@ -313,7 +313,15 @@
                 <button type="button" class="btn" id="btn-fetch-gemini-models" style="padding:5px 10px;font-size:12px;">🔄 拉取账号可用模型</button>
               </div>
               <div class="form-grid">
-                <div class="span-2"><label>Gemini API Key</label><input type="password" id="set-gemini-key" class="input" placeholder="AIza..."></div>
+                <div class="span-2">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <label>Gemini API Key</label>
+                    <label class="mini-check" id="wrap-clear-gemini-key" hidden style="font-size:12px;color:var(--rose);">
+                      <input type="checkbox" id="chk-clear-gemini-key"> 清空已存密钥
+                    </label>
+                  </div>
+                  <input type="password" id="set-gemini-key" class="input" placeholder="AIza..." autocomplete="off">
+                </div>
                 <div>
                   <label>Live 实时语音模型（点下拉查看全部可用模型）</label>
                   <select id="select-gemini-live" class="select" style="margin-bottom:6px;"></select>
@@ -341,7 +349,15 @@
             <div class="provider-block">
               <h4>🎙 OpenAI（支持 Realtime 实时语音 + OpenAI TTS 真人播音）</h4>
               <div class="form-grid">
-                <div><label>OpenAI API Key</label><input type="password" id="set-openai-key" class="input" placeholder="sk-..."></div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <label>OpenAI API Key</label>
+                    <label class="mini-check" id="wrap-clear-openai-key" hidden style="font-size:12px;color:var(--rose);">
+                      <input type="checkbox" id="chk-clear-openai-key"> 清空已存密钥
+                    </label>
+                  </div>
+                  <input type="password" id="set-openai-key" class="input" placeholder="sk-..." autocomplete="off">
+                </div>
                 <div><label>Base URL</label><input type="url" id="set-openai-url" class="input" placeholder="https://api.openai.com/v1"></div>
                 <div><label>Realtime 实时模型</label><input type="text" id="set-openai-rt" class="input" placeholder="gpt-4o-realtime-preview"></div>
                 <div>
@@ -360,7 +376,15 @@
             <div class="provider-block">
               <h4>💬 DeepSeek（国内直连，适合文本/转写混说对话与地道改写）</h4>
               <div class="form-grid">
-                <div><label>DeepSeek API Key</label><input type="password" id="set-deepseek-key" class="input" placeholder="sk-..."></div>
+                <div>
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <label>DeepSeek API Key</label>
+                    <label class="mini-check" id="wrap-clear-deepseek-key" hidden style="font-size:12px;color:var(--rose);">
+                      <input type="checkbox" id="chk-clear-deepseek-key"> 清空已存密钥
+                    </label>
+                  </div>
+                  <input type="password" id="set-deepseek-key" class="input" placeholder="sk-..." autocomplete="off">
+                </div>
                 <div><label>模型名称</label><input type="text" id="set-deepseek-model" class="input" placeholder="deepseek-chat"></div>
                 <div class="span-2"><label>Base URL</label><input type="url" id="set-deepseek-url" class="input" placeholder="https://api.deepseek.com/v1"></div>
               </div>

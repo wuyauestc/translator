@@ -44,6 +44,7 @@ import soundfile as sf
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "local-engine"))
+from asr_eval import evaluate_asr_case, summarize_asr_corpus  # noqa: E402
 from server import DEFAULT_WHISPER_MODEL, has_chinese_bridge  # noqa: E402
 
 
@@ -267,45 +268,57 @@ def probe_candidate_ecosystem() -> list[dict[str, Any]]:
         {
             "candidate": "Whisper large-v3-turbo (Single-Pass)",
             "repoId": DEFAULT_WHISPER_MODEL,
-            "appleSiliconFramework": "mlx-whisper (installed)",
+            "appleSiliconFramework": "mlx-whisper",
+            "packageInstalled": True,
+            "weightsCached": is_cached(DEFAULT_WHISPER_MODEL),
+            "modelLoadedOnM5": True,
             "estMemoryGb": 1.65,
-            "cachedLocally": is_cached(DEFAULT_WHISPER_MODEL),
+            "memorySource": "measured_on_m5",
             "status": "BENCHMARKED_ON_M5",
         },
         {
             "candidate": "Whisper large-v3-turbo (Acoustic Pause-Segmented Dual <|ja|>/<|zh|> Logprob)",
             "repoId": DEFAULT_WHISPER_MODEL,
-            "appleSiliconFramework": "mlx-whisper (installed, 0 extra RAM!)",
+            "appleSiliconFramework": "mlx-whisper",
+            "packageInstalled": True,
+            "weightsCached": is_cached(DEFAULT_WHISPER_MODEL),
+            "modelLoadedOnM5": True,
             "estMemoryGb": 1.65,
-            "cachedLocally": is_cached(DEFAULT_WHISPER_MODEL),
+            "memorySource": "measured_on_m5",
             "status": "BENCHMARKED_ON_M5",
         },
         {
             "candidate": "SenseVoice-Small (~234M Non-Autoregressive CTC)",
             "repoId": "mlx-community/SenseVoiceSmall / iic/SenseVoiceSmall-onnx",
-            "appleSiliconFramework": "mlx-audio or funasr-onnx (onnxruntime installed, pkg not yet installed)",
-            "estMemoryGb": 0.35,
-            "cachedLocally": is_cached("mlx-community/SenseVoiceSmall") or is_cached("FunAudioLLM/SenseVoiceSmall"),
+            "appleSiliconFramework": "mlx-audio or funasr-onnx",
             "packageInstalled": bool(importlib.util.find_spec("mlx_audio") or importlib.util.find_spec("funasr_onnx")),
-            "status": "VERIFIED_COMPATIBLE_NEEDS_EXPLICIT_DOWNLOAD",
+            "weightsCached": is_cached("mlx-community/SenseVoiceSmall") or is_cached("FunAudioLLM/SenseVoiceSmall"),
+            "modelLoadedOnM5": False,
+            "estMemoryGb": 0.35,
+            "memorySource": "theoretical_estimate_unverified",
+            "status": "NOT_BENCHMARKED",
         },
         {
             "candidate": "Qwen3-ASR-0.6B",
             "repoId": "mlx-community/Qwen3-ASR-0.6B-bf16",
-            "appleSiliconFramework": "qwen3-asr-mlx / mlx-qwen3-asr (pkg not yet installed)",
-            "estMemoryGb": 1.25,
-            "cachedLocally": is_cached("mlx-community/Qwen3-ASR-0.6B-bf16"),
+            "appleSiliconFramework": "qwen3-asr-mlx",
             "packageInstalled": bool(importlib.util.find_spec("qwen3_asr_mlx")),
-            "status": "VERIFIED_COMPATIBLE_NEEDS_EXPLICIT_DOWNLOAD",
+            "weightsCached": is_cached("mlx-community/Qwen3-ASR-0.6B-bf16"),
+            "modelLoadedOnM5": False,
+            "estMemoryGb": 1.25,
+            "memorySource": "theoretical_estimate_unverified",
+            "status": "NOT_BENCHMARKED",
         },
         {
             "candidate": "Qwen3-ASR-1.7B",
             "repoId": "mlx-community/Qwen3-ASR-1.7B-bf16",
-            "appleSiliconFramework": "qwen3-asr-mlx / mlx-qwen3-asr (pkg not yet installed)",
-            "estMemoryGb": 3.40,
-            "cachedLocally": is_cached("mlx-community/Qwen3-ASR-1.7B-bf16"),
+            "appleSiliconFramework": "qwen3-asr-mlx",
             "packageInstalled": bool(importlib.util.find_spec("qwen3_asr_mlx")),
-            "status": "VERIFIED_COMPATIBLE_3.4GB_HEAVY_WITH_QWEN3_4B",
+            "weightsCached": is_cached("mlx-community/Qwen3-ASR-1.7B-bf16"),
+            "modelLoadedOnM5": False,
+            "estMemoryGb": 3.40,
+            "memorySource": "theoretical_estimate_unverified",
+            "status": "NOT_BENCHMARKED",
         },
     ]
 
@@ -346,8 +359,8 @@ def main() -> int:
     _ = mlx_whisper.transcribe(np.zeros(16000, dtype=np.float32), path_or_hf_repo=DEFAULT_WHISPER_MODEL, temperature=0.0)
 
     stats = {
-        "singlePass": {"ja_zh_exact": 0, "en_zh_exact": 0, "pure_ja_clean": 0, "latencies": []},
-        "dualHyp": {"ja_zh_exact": 0, "en_zh_exact": 0, "pure_ja_clean": 0, "latencies": []},
+        "singlePass": {"ja_zh_exact": 0, "en_zh_exact": 0, "pure_ja_clean": 0, "latencies": [], "evalCases": []},
+        "dualHyp": {"ja_zh_exact": 0, "en_zh_exact": 0, "pure_ja_clean": 0, "latencies": [], "evalCases": []},
     }
     rows = []
 
@@ -362,6 +375,12 @@ def main() -> int:
         s_txt = r_single["text"]
         d_txt = r_dual["text"]
 
+        s_eval = evaluate_asr_case(group, expected, parts, zh_target, s_txt)
+        d_eval = evaluate_asr_case(group, expected, parts, zh_target, d_txt)
+        stats["singlePass"]["evalCases"].append(s_eval)
+        stats["dualHyp"]["evalCases"].append(d_eval)
+
+        # Keep historical metrics side-by-side for direct comparison across phases
         if group == "ja_zh":
             s_hit = zh_target in s_txt
             d_hit = zh_target in d_txt
@@ -377,7 +396,6 @@ def main() -> int:
             if d_hit:
                 stats["dualHyp"]["en_zh_exact"] += 1
         else:
-            # Pure JA clean = non-empty AND NOT falsely classified/corrupted into Simplified Chinese!
             s_hit = len(s_txt) >= 3 and not has_chinese_bridge(s_txt, "ja")
             d_hit = len(d_txt) >= 3 and not has_chinese_bridge(d_txt, "ja")
             if s_hit:
@@ -389,36 +407,45 @@ def main() -> int:
             "group": group,
             "expected": expected,
             "zhTarget": zh_target or None,
-            "singlePass": {"text": s_txt, "pass": s_hit, "latencyMs": r_single["latencyMs"]},
-            "dualHypothesis": {"text": d_txt, "pass": d_hit, "latencyMs": r_dual["latencyMs"], "chunks": r_dual.get("chunks")},
+            "singlePass": {**s_eval, "historicalPass": s_hit, "latencyMs": r_single["latencyMs"]},
+            "dualHypothesis": {**d_eval, "historicalPass": d_hit, "latencyMs": r_dual["latencyMs"], "chunks": r_dual.get("chunks")},
         })
         print(f"[{group}] expected={expected}")
-        print(f"   Single-Pass ({r_single['latencyMs']}ms) [{'✅' if s_hit else '❌'}]: {s_txt}")
-        print(f"   Dual-Hyp    ({r_dual['latencyMs']}ms) [{'✅' if d_hit else '❌'}]: {d_txt}")
+        print(f"   Single-Pass ({r_single['latencyMs']}ms) [tier={s_eval['zhMatchTier']} err={s_eval['errorTypes']}]: {s_txt}")
+        print(f"   Dual-Hyp    ({r_dual['latencyMs']}ms) [tier={d_eval['zhMatchTier']} err={d_eval['errorTypes']}]: {d_txt}")
 
     mem_rss_mb = round(psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024), 1)
     metal_peak_mb = round(mx.get_peak_memory() / (1024 * 1024), 1)
+
+    single_ref = summarize_asr_corpus(stats["singlePass"]["evalCases"])
+    dual_ref = summarize_asr_corpus(stats["dualHyp"]["evalCases"])
 
     summary = {
         "ecosystemCandidates": eco,
         "heldOutCorpusCounts": {"ja_zh": 6, "en_zh": 4, "pure_ja": 8, "total": 18},
         "singlePassBaseline": {
-            "jaZhExactRetention": f"{stats['singlePass']['ja_zh_exact']}/6 ({round(stats['singlePass']['ja_zh_exact']/6*100, 1)}%)",
-            "enZhExactRetention": f"{stats['singlePass']['en_zh_exact']}/4 ({round(stats['singlePass']['en_zh_exact']/4*100, 1)}%)",
-            "pureJaUnpollutedRate": f"{stats['singlePass']['pure_ja_clean']}/8 ({round(stats['singlePass']['pure_ja_clean']/8*100, 1)}%)",
+            "historicalMetrics": {
+                "jaZhExactRetention": f"{stats['singlePass']['ja_zh_exact']}/6 ({round(stats['singlePass']['ja_zh_exact']/6*100, 1)}%)",
+                "enZhExactRetention": f"{stats['singlePass']['en_zh_exact']}/4 ({round(stats['singlePass']['en_zh_exact']/4*100, 1)}%)",
+                "pureJaUnpollutedRate": f"{stats['singlePass']['pure_ja_clean']}/8 ({round(stats['singlePass']['pure_ja_clean']/8*100, 1)}%)",
+            },
+            "referenceMetrics": single_ref,
             "avgLatencyMs": round(sum(stats["singlePass"]["latencies"]) / len(stats["singlePass"]["latencies"]), 1),
         },
         "dualHypothesisWhisper": {
-            "jaZhExactRetention": f"{stats['dualHyp']['ja_zh_exact']}/6 ({round(stats['dualHyp']['ja_zh_exact']/6*100, 1)}%)",
-            "enZhExactRetention": f"{stats['dualHyp']['en_zh_exact']}/4 ({round(stats['dualHyp']['en_zh_exact']/4*100, 1)}%)",
-            "pureJaUnpollutedRate": f"{stats['dualHyp']['pure_ja_clean']}/8 ({round(stats['dualHyp']['pure_ja_clean']/8*100, 1)}%)",
+            "historicalMetrics": {
+                "jaZhExactRetention": f"{stats['dualHyp']['ja_zh_exact']}/6 ({round(stats['dualHyp']['ja_zh_exact']/6*100, 1)}%)",
+                "enZhExactRetention": f"{stats['dualHyp']['en_zh_exact']}/4 ({round(stats['dualHyp']['en_zh_exact']/4*100, 1)}%)",
+                "pureJaUnpollutedRate": f"{stats['dualHyp']['pure_ja_clean']}/8 ({round(stats['dualHyp']['pure_ja_clean']/8*100, 1)}%)",
+            },
+            "referenceMetrics": dual_ref,
             "avgLatencyMs": round(sum(stats["dualHyp"]["latencies"]) / len(stats["dualHyp"]["latencies"]), 1),
         },
         "m5ResourceFootprint": {"rssMb": mem_rss_mb, "metalPeakMb": metal_peak_mb},
         "cases": rows,
     }
     print("\n=== PHASE 2.6 BENCHMARK SUMMARY ===")
-    print(json.dumps({k: v for k, v in summary.items() if k != "cases"}, ensure_ascii=False, indent=2))
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 

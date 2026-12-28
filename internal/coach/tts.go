@@ -40,7 +40,17 @@ func NewTTSService(client *http.Client) *TTSService {
 	}
 }
 
+// CloudTTSMaxBudget bounds all online TTS attempts combined so local TTS fallback always retains >=10s of request budget.
+const CloudTTSMaxBudget = 3200 * time.Millisecond
+
 func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, cfg config.Settings) ([]byte, string, string, error) {
+	return t.SynthesizeWithCloudCtx(ctx, ctx, text, lang, accent, cfg)
+}
+
+func (t *TTSService) SynthesizeWithCloudCtx(ctx, cloudCtx context.Context, text, lang, accent string, cfg config.Settings) ([]byte, string, string, error) {
+	if cloudCtx == nil {
+		cloudCtx = ctx
+	}
 	clean := strings.TrimSpace(text)
 	if clean == "" {
 		return nil, "", "", errors.New("朗读内容为空")
@@ -58,7 +68,7 @@ func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, 
 		lang = inferSpeechLang(clean)
 	}
 
-	strictOffline := cfg.OfflineStrict || cfg.Engine == "local"
+	strictOffline := cfg.OfflineStrict || cfg.Engine == "local" || cloudCtx.Err() != nil
 	cacheKey := fmt.Sprintf("%s|%s|%s|%v|%v", lang, accent, clean, strings.TrimSpace(cfg.OpenAI.APIKey) != "", strictOffline)
 	t.mu.Lock()
 	if hit, ok := t.cache[cacheKey]; ok {
@@ -67,22 +77,37 @@ func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, 
 	}
 	t.mu.Unlock()
 
-	// 0. Local Offline TTS Engine (Kokoro-82M via local-engine -> macOS offline `say` fallback)
-	if strictOffline {
+	tryLocalFallback := func() ([]byte, string, string, error) {
 		if data, ct, backend, err := t.fetchLocalEngineTTS(ctx, clean, lang, accent, cfg.Local); err == nil && len(data) > 300 {
-			t.putCache(cacheKey, data, ct)
 			return data, ct, backend, nil
 		}
 		if data, ct, err := t.synthesizeMacOffline(ctx, clean, lang, accent); err == nil && len(data) > 300 {
-			t.putCache(cacheKey, data, ct)
 			return data, ct, "local-macos-say", nil
 		}
-		return nil, "", "", errors.New("严格离线模式下本地 TTS 未就绪：请启动本地 MLX 引擎（scripts/start-local-engine.sh）")
+		return nil, "", "", errors.New("本地离线 TTS 未就绪：请启动本地 MLX 引擎（scripts/start-local-engine.sh）")
 	}
 
+	// 0. Local Offline TTS Engine (Kokoro-82M via local-engine -> macOS offline `say` fallback)
+	if strictOffline {
+		data, ct, backend, err := tryLocalFallback()
+		if err == nil {
+			t.putCache(cacheKey, data, ct)
+		}
+		return data, ct, backend, err
+	}
+
+	// Bound ALL cloud TTS attempts combined under one shared sub-budget derived from cloudCtx:
+	// - Cancels instantly if OfflineStrict turns ON mid-request (0 subsequent cloud providers attempted)
+	// - Never starves local fallback when Wi-Fi hangs/times out
+	cloudTryCtx, cancelCloudTry := context.WithTimeout(cloudCtx, CloudTTSMaxBudget)
+	defer cancelCloudTry()
+
 	// 1. If OpenAI API Key is configured, use OpenAI Neural TTS for studio-grade human voice
-	if strings.TrimSpace(cfg.OpenAI.APIKey) != "" {
-		if data, ct, err := t.fetchOpenAITTS(ctx, clean, cfg.OpenAI); err == nil && len(data) > 300 {
+	if strings.TrimSpace(cfg.OpenAI.APIKey) != "" && cloudTryCtx.Err() == nil {
+		oaiCtx, cancelOAI := context.WithTimeout(cloudTryCtx, 2000*time.Millisecond)
+		data, ct, err := t.fetchOpenAITTS(oaiCtx, clean, cfg.OpenAI)
+		cancelOAI()
+		if err == nil && len(data) > 300 {
 			t.putCache(cacheKey, data, ct)
 			return data, ct, "openai-tts", nil
 		}
@@ -144,19 +169,24 @@ func (t *TTSService) Synthesize(ctx context.Context, text, lang, accent string, 
 
 	var lastErr error
 	for _, c := range cands {
-		data, ct, err := t.fetchAudioURL(ctx, c.url)
+		if cloudTryCtx.Err() != nil {
+			break
+		}
+		perCandCtx, cancelCand := context.WithTimeout(cloudTryCtx, 1800*time.Millisecond)
+		data, ct, err := t.fetchAudioURL(perCandCtx, c.url)
+		cancelCand()
 		if err == nil && len(data) > 300 {
 			t.putCache(cacheKey, data, ct)
 			return data, ct, c.source, nil
 		}
 		lastErr = err
 	}
-	// 3. Automatic offline fallback when Wi-Fi/network is disconnected even if user forgot to toggle OfflineStrict!
-	if data, ct, backend, err := t.fetchLocalEngineTTS(ctx, clean, lang, accent, cfg.Local); err == nil && len(data) > 300 {
+	// 3. Automatic local fallback when Wi-Fi disconnects, times out, or OfflineStrict was switched ON mid-request!
+	if data, ct, backend, err := tryLocalFallback(); err == nil {
 		return data, ct, backend, nil
 	}
-	if data, ct, err := t.synthesizeMacOffline(ctx, clean, lang, accent); err == nil && len(data) > 300 {
-		return data, ct, "local-macos-say", nil
+	if lastErr == nil {
+		lastErr = cloudTryCtx.Err()
 	}
 	if lastErr == nil {
 		lastErr = errors.New("TTS 音频获取失败")

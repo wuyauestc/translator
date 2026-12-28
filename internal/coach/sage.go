@@ -176,20 +176,19 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 	userTurns := 0
 	scoreSum, scoreCount := 0, 0
 	verifiedAudioTurns := 0
+	lowScoreAudioTurns := 0
+	var verifiedIssueAnchors []string
+	addAnchor := func(s string) {
+		v := strings.ToLower(strings.TrimSpace(s))
+		if len([]rune(v)) >= 2 {
+			verifiedIssueAnchors = append(verifiedIssueAnchors, v)
+		}
+	}
 	var transcriptBuf strings.Builder
 	for _, t := range req.Turns {
 		role := "Learner"
 		if t.Role == "ai" || t.Role == "assistant" {
 			role = "Mentor"
-		} else {
-			userTurns++
-			if t.Score > 0 {
-				scoreSum += t.Score
-				scoreCount++
-				verifiedAudioTurns++
-			} else if t.EvidenceLevel == "L2" || t.EvidenceLevel == "L3" || t.EvidenceLevel == "L4" {
-				verifiedAudioTurns++
-			}
 		}
 		evTag := t.EvidenceLevel
 		if evTag == "" {
@@ -199,8 +198,18 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 				evTag = "L0"
 			}
 		}
+		turnVerified := evTag == "L2" || evTag == "L3" || evTag == "L4"
 		if role == "Learner" {
-			if evTag == "L2" || evTag == "L3" || evTag == "L4" {
+			userTurns++
+			if turnVerified {
+				verifiedAudioTurns++
+				if t.Score > 0 {
+					scoreSum += t.Score
+					scoreCount++
+					if t.Score < 85 {
+						lowScoreAudioTurns++
+					}
+				}
 				transcriptBuf.WriteString(fmt.Sprintf("%s [%s VERIFIED AUDIO]: %s\n", role, evTag, strings.TrimSpace(t.Text)))
 			} else {
 				transcriptBuf.WriteString(fmt.Sprintf("%s [%s TEXT/ASR ONLY - DO NOT CRITIQUE PRONUNCIATION OF THIS TURN]: %s\n", role, evTag, strings.TrimSpace(t.Text)))
@@ -208,12 +217,17 @@ func (a *Analyzer) GenerateReflection(ctx context.Context, req ReflectionRequest
 		} else {
 			transcriptBuf.WriteString(fmt.Sprintf("%s: %s\n", role, strings.TrimSpace(t.Text)))
 		}
-		if t.Score > 0 {
+		if turnVerified && t.Score > 0 {
 			transcriptBuf.WriteString(fmt.Sprintf("  [pronunciationScore=%d]\n", t.Score))
 		}
-		for _, iss := range t.Issues {
-			if iss.EvidenceLevel == "" || iss.EvidenceLevel == "L2" || iss.EvidenceLevel == "L3" || iss.EvidenceLevel == "L4" {
-				transcriptBuf.WriteString(fmt.Sprintf("  [verifiedAudioIssue: %s (%s) -> %s]\n", iss.Word, iss.IssueType, iss.Tip))
+		// STRICT PROVENANCE: An issue qualifies as verifiedAudioIssue ONLY when BOTH its turn has verified audio AND the issue itself isn't L0/L1!
+		if turnVerified {
+			for _, iss := range t.Issues {
+				if iss.EvidenceLevel == "" || iss.EvidenceLevel == "L2" || iss.EvidenceLevel == "L3" || iss.EvidenceLevel == "L4" {
+					transcriptBuf.WriteString(fmt.Sprintf("  [verifiedAudioIssue: %s (%s) -> %s]\n", iss.Word, iss.IssueType, iss.Tip))
+					addAnchor(iss.Word)
+					addAnchor(iss.IssueType)
+				}
 			}
 		}
 		for _, cs := range t.CodeSwitchFixes {
@@ -318,9 +332,21 @@ Return STRICTLY valid JSON:
 	rec.TurnCount = userTurns
 	rec.AvgScore = avgScore
 	rec.EngineUsed = engine
-	if verifiedAudioTurns == 0 {
-		// Hard code-level guard: NEVER write fabricated pronunciation roots without audio evidence!
+	if verifiedAudioTurns == 0 || (len(verifiedIssueAnchors) == 0 && lowScoreAudioTurns == 0) {
+		// Hard provenance guard: NEVER emit pronunciation roots when verified audio turns had zero pronunciation issues!
 		rec.PronunciationRoots = []string{}
+	} else if len(verifiedIssueAnchors) > 0 {
+		var grounded []string
+		for _, root := range rec.PronunciationRoots {
+			low := strings.ToLower(root)
+			for _, anc := range verifiedIssueAnchors {
+				if strings.Contains(low, anc) {
+					grounded = append(grounded, root)
+					break
+				}
+			}
+		}
+		rec.PronunciationRoots = grounded
 	}
 	if strings.TrimSpace(rec.Title) == "" {
 		rec.Title = sc.Title + " · 智者复盘"

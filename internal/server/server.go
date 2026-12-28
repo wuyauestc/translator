@@ -149,19 +149,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		cfg := s.cfgStore.Get()
-		localReady := cfg.OfflineStrict || cfg.Engine == "local"
-		ready := localReady || strings.TrimSpace(cfg.Gemini.APIKey) != "" || strings.TrimSpace(cfg.OpenAI.APIKey) != ""
-		if r.URL.Query().Get("redact") == "1" {
-			cfg.Gemini.APIKey = ""
-			cfg.OpenAI.APIKey = ""
-			cfg.DeepSeek.APIKey = ""
-		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
-			"settings":      cfg,
+			"settings":      config.PublicSettings(cfg),
 			"dataDir":       s.cfgStore.DataDir(),
 			"detectedProxy": platform.DetectSystemProxy(),
-			"liveReady":     ready,
+			"liveReady":     config.HasLiveCredentials(cfg),
 		})
 	case http.MethodPost, http.MethodPut:
 		var rawBody map[string]any
@@ -191,7 +184,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 					"ok":                    false,
 					"staleOfflineProtected": true,
 					"error":                 "另一个标签页已启用「🛡 严格纯离线模式」，旧页面配置不能静默关闭离线保护；如需退出离线请显式点击退出离线按钮",
-					"settings":              cur,
+					"settings":              config.PublicSettings(cur),
 					"liveReady":             true,
 				})
 				return
@@ -202,11 +195,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if !wasOffline && saved.OfflineStrict && s.liveRelay != nil {
 			s.liveRelay.CloseCloudSessions("已切入严格纯离线模式，已有云端实时连接已自动关闭")
 		}
-		localReady := saved.OfflineStrict || saved.Engine == "local"
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
-			"settings":  saved,
-			"liveReady": localReady || strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+			"settings":  config.PublicSettings(saved),
+			"liveReady": config.HasLiveCredentials(saved),
 		})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -241,12 +233,11 @@ func (s *Server) handleSettingsOffline(w http.ResponseWriter, r *http.Request) {
 	if saved.OfflineStrict && s.liveRelay != nil {
 		closedCloud = s.liveRelay.CloseCloudSessions("已切入严格纯离线模式，已有云端实时连接已自动关闭")
 	}
-	localReady := saved.OfflineStrict || saved.Engine == "local"
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
-		"settings":            saved,
+		"settings":            config.PublicSettings(saved),
 		"closedCloudSessions": closedCloud,
-		"liveReady":           localReady || strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+		"liveReady":           config.HasLiveCredentials(saved),
 	})
 }
 
@@ -267,11 +258,10 @@ func (s *Server) handleSettingsPreferences(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	localReady := saved.OfflineStrict || saved.Engine == "local"
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
-		"settings":  saved,
-		"liveReady": localReady || strings.TrimSpace(saved.Gemini.APIKey) != "" || strings.TrimSpace(saved.OpenAI.APIKey) != "",
+		"settings":  config.PublicSettings(saved),
+		"liveReady": config.HasLiveCredentials(saved),
 	})
 }
 
@@ -870,7 +860,9 @@ func (s *Server) handleTTS(w http.ResponseWriter, r *http.Request) {
 	accent := r.URL.Query().Get("accent")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	data, ct, source, err := s.tts.Synthesize(ctx, text, lang, accent, s.cfgStore.Get())
+	cloudCtx, cancelCloud := s.cfgStore.CloudContext(ctx)
+	defer cancelCloud()
+	data, ct, source, err := s.tts.SynthesizeWithCloudCtx(ctx, cloudCtx, text, lang, accent, s.cfgStore.Get())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -893,9 +885,10 @@ func (s *Server) handleTestEngine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "参数错误")
 		return
 	}
-	// Unified OfflineStrict policy: NEVER let /api/test-engine bypass saved OfflineStrict!
+	// Unified OfflineStrict & tri-state credential resolution:
 	savedCfg := s.cfgStore.Get()
 	testCfg := req.Settings
+	config.ResolveCredentials(&testCfg, savedCfg)
 	if savedCfg.OfflineStrict {
 		testCfg.OfflineStrict = true
 		testCfg.Engine = "local"

@@ -380,18 +380,18 @@ func (a *Analyzer) evaluateShadowingLocal(ctx context.Context, req ShadowRequest
 		return ShadowResponse{}, fmt.Errorf("本地声学对比失败（请确认已启动 local-engine）：%w", err)
 	}
 
-	// 2. Local Whisper verbatim check (verify the user actually spoke the intended sentence!)
-	heard := strings.TrimSpace(req.Transcript)
+	// 2. Local Whisper verbatim check (STRICTLY from actual audio ASR — never fall back to untrusted client transcript!)
+	heard := ""
 	var asrResp localASRResponse
 	if aErr := a.doLocalJSON(ctx, http.MethodPost, base+"/asr", map[string]any{
 		"audioBase64":  stripDataURLPrefix(req.AudioBase64),
 		"targetLang":   req.TargetLang,
 		"whisperModel": cfg.Local.WhisperModel,
-	}, 30*time.Second, &asrResp); aErr == nil && strings.TrimSpace(asrResp.VerbatimTranscript) != "" {
+	}, 30*time.Second, &asrResp); aErr == nil {
 		heard = strings.TrimSpace(asrResp.VerbatimTranscript)
 	}
 
-	contentStatus, _ := VerifyShadowContentMatch(req.TargetLang, req.TargetSentence, heard)
+	contentStatus, _ := VerifyShadowContentMatchWithReading(req.TargetLang, req.TargetSentence, req.TargetReading, heard)
 	prosodyStatus := rep.Verdict
 	if !rep.Quality.OK {
 		prosodyStatus = "insufficient_evidence"

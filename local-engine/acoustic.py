@@ -368,10 +368,12 @@ def analyze_acoustic_pair(
         "summary": "暂无示范时长对照。",
     }
 
-    # Explicit honest scope note for spectral/formant phoneme drills
+    # Explicit honest scope note for spectral/formant phoneme & mora-aligned geminate drills
     phoneme_notice = ""
     if drill_category == "minimal_pair":
         phoneme_notice = "说明：当前 L3 声学引擎测量的是 F0 音高走向与时长节拍；/θ/-/s/、/r/-/l/、/ɪ/-/iː/、/æ/-/ɛ/ 等音素音色差异尚未自动判定，请配合盲听与「原声 vs 示范连播」人工复听。"
+    elif drill_category == "geminate" or (lang == "ja" and drill_category == "prosody"):
+        phoneme_notice = "说明：当前 L3 声学引擎测量总时长比例与句内闭塞/停顿是否存在；尚未做拍（Mora）级强制对齐，暂不自动判定促音或长音具体落在哪一拍。"
 
     if not quality["ok"] or len(user_feat["curve"]) < 4:
         verdict = "insufficient_evidence"
@@ -424,7 +426,7 @@ def analyze_acoustic_pair(
             dur_verdict = "review_suggested"
             dur_msg = f"总时长偏长（示范比 {dur_ratio:.2f}x），词间停顿或拖拍偏多。"
         else:
-            dur_msg = f"总时长比例稳健（你的 {user_feat['durationMs']}ms vs 示范 {ref_feat['durationMs']}ms，比例 {dur_ratio:.2f}x）。"
+            dur_msg = f"总时长比例稳健（你的 {user_feat['durationMs']}ms vs 示范 {ref_feat['durationMs']}ms，比例 {dur_ratio:.2f}x；注：当前仅核验总时长与闭塞存在性，未定位具体拍位）。"
 
         # Check internal silence / geminate stop-closure mismatch even when overall duration matches!
         if ref_pause_ms >= 140 and user_pause_ms < ref_pause_ms * 0.45 and (ref_pause_ms - user_pause_ms) >= 100:

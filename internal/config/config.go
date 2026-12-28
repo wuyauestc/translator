@@ -1,14 +1,18 @@
 package config
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
 type GeminiConfig struct {
 	APIKey     string `json:"apiKey"`
+	HasKey     bool   `json:"hasKey,omitempty"`
+	ClearKey   bool   `json:"clearKey,omitempty"`
 	LiveModel  string `json:"liveModel"`
 	CoachModel string `json:"coachModel"`
 	Voice      string `json:"voice"`
@@ -16,6 +20,8 @@ type GeminiConfig struct {
 
 type OpenAIConfig struct {
 	APIKey        string `json:"apiKey"`
+	HasKey        bool   `json:"hasKey,omitempty"`
+	ClearKey      bool   `json:"clearKey,omitempty"`
 	BaseURL       string `json:"baseUrl"`
 	RealtimeModel string `json:"realtimeModel"`
 	CoachModel    string `json:"coachModel"`
@@ -23,9 +29,11 @@ type OpenAIConfig struct {
 }
 
 type DeepSeekConfig struct {
-	APIKey  string `json:"apiKey"`
-	BaseURL string `json:"baseUrl"`
-	Model   string `json:"model"`
+	APIKey   string `json:"apiKey"`
+	HasKey   bool   `json:"hasKey,omitempty"`
+	ClearKey bool   `json:"clearKey,omitempty"`
+	BaseURL  string `json:"baseUrl"`
+	Model    string `json:"model"`
 }
 
 type LocalConfig struct {
@@ -117,6 +125,7 @@ type Store struct {
 	mu       sync.RWMutex
 	path     string
 	settings Settings
+	onlineCh chan struct{} // open while online; closed immediately when OfflineStrict turns ON
 }
 
 func NewStore(dataDir string) (*Store, error) {
@@ -126,9 +135,87 @@ func NewStore(dataDir string) (*Store, error) {
 	s := &Store{
 		path:     filepath.Join(dataDir, "config.json"),
 		settings: DefaultSettings(),
+		onlineCh: make(chan struct{}),
 	}
 	_ = s.load()
+	if s.settings.OfflineStrict {
+		close(s.onlineCh)
+		s.onlineCh = nil
+	}
 	return s, nil
+}
+
+// PublicSettings strips raw API keys from every HTTP response while exposing boolean HasKey status.
+func PublicSettings(cfg Settings) Settings {
+	cfg.Gemini.HasKey = strings.TrimSpace(cfg.Gemini.APIKey) != ""
+	cfg.Gemini.APIKey = ""
+	cfg.Gemini.ClearKey = false
+
+	cfg.OpenAI.HasKey = strings.TrimSpace(cfg.OpenAI.APIKey) != ""
+	cfg.OpenAI.APIKey = ""
+	cfg.OpenAI.ClearKey = false
+
+	cfg.DeepSeek.HasKey = strings.TrimSpace(cfg.DeepSeek.APIKey) != ""
+	cfg.DeepSeek.APIKey = ""
+	cfg.DeepSeek.ClearKey = false
+	return cfg
+}
+
+// HasLiveCredentials reports whether real-time voice mode is ready (either local engine or stored cloud keys).
+func HasLiveCredentials(cfg Settings) bool {
+	return cfg.OfflineStrict || cfg.Engine == "local" ||
+		strings.TrimSpace(cfg.Gemini.APIKey) != "" ||
+		strings.TrimSpace(cfg.OpenAI.APIKey) != ""
+}
+
+// ResolveCredentials applies tri-state credential intent against existing stored settings:
+//   - ClearKey == true      -> delete stored key ("")
+//   - non-empty APIKey      -> replace with new key
+//   - empty APIKey & !Clear -> keep existing stored key untouched
+func ResolveCredentials(next *Settings, cur Settings) {
+	resolve := func(in string, clear bool, existing string) string {
+		if clear {
+			return ""
+		}
+		if v := strings.TrimSpace(in); v != "" {
+			return v
+		}
+		return existing
+	}
+	next.Gemini.APIKey = resolve(next.Gemini.APIKey, next.Gemini.ClearKey, cur.Gemini.APIKey)
+	next.Gemini.ClearKey = false
+	next.Gemini.HasKey = false
+
+	next.OpenAI.APIKey = resolve(next.OpenAI.APIKey, next.OpenAI.ClearKey, cur.OpenAI.APIKey)
+	next.OpenAI.ClearKey = false
+	next.OpenAI.HasKey = false
+
+	next.DeepSeek.APIKey = resolve(next.DeepSeek.APIKey, next.DeepSeek.ClearKey, cur.DeepSeek.APIKey)
+	next.DeepSeek.ClearKey = false
+	next.DeepSeek.HasKey = false
+}
+
+// CloudContext returns a context that is canceled immediately if OfflineStrict is already active
+// OR the instant OfflineStrict is enabled while an outbound cloud request is in flight.
+func (s *Store) CloudContext(parent context.Context) (context.Context, context.CancelFunc) {
+	s.mu.RLock()
+	offline := s.settings.OfflineStrict || s.settings.Engine == "local"
+	ch := s.onlineCh
+	s.mu.RUnlock()
+
+	ctx, cancel := context.WithCancel(parent)
+	if offline || ch == nil {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-ch:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 func fillDefaults(cfg *Settings) {
@@ -257,6 +344,14 @@ func (s *Store) persistLocked(next Settings) (Settings, error) {
 		_ = os.Remove(tmp)
 		return s.settings, err
 	}
+	if next.OfflineStrict {
+		if s.onlineCh != nil {
+			close(s.onlineCh)
+			s.onlineCh = nil
+		}
+	} else if s.onlineCh == nil {
+		s.onlineCh = make(chan struct{})
+	}
 	s.settings = next
 	return s.settings, nil
 }
@@ -265,7 +360,8 @@ func (s *Store) Save(next Settings) (Settings, error) {
 	return s.SaveGuarded(next, true)
 }
 
-// SaveGuarded prevents a stale browser tab from silently disabling an already-enabled OfflineStrict policy.
+// SaveGuarded prevents a stale browser tab from silently disabling an already-enabled OfflineStrict policy
+// and applies tri-state credential semantics so blank form saves never overwrite or resurrect keys.
 func (s *Store) SaveGuarded(next Settings, confirmExitOffline bool) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -275,6 +371,7 @@ func (s *Store) SaveGuarded(next Settings, confirmExitOffline bool) (Settings, e
 			return s.settings, ErrStaleOfflineDowngrade
 		}
 	}
+	ResolveCredentials(&next, s.settings)
 	if next.OfflineStrict {
 		next.Engine = "local"
 	}

@@ -160,6 +160,19 @@ class ServerUtilsTest(unittest.TestCase):
         self.assertEqual(eb.push("Hello Mr. "), [])
         self.assertEqual(eb.push("Smith, welcome! "), ["Hello Mr. Smith, welcome!"])
 
+    def test_tts_nfkc_and_context_routing(self):
+        from tts_engine import resolve_tts_lang
+
+        # Half-width katakana MUST normalize via NFKC and route to Japanese (never English Kokoro!)
+        clean_hw, lang_hw = resolve_tts_lang("ﾊｼ", "en")
+        self.assertEqual(clean_hw, "ハシ")
+        self.assertEqual(lang_hw, "ja")
+
+        # Shared Kanji without Kana respects context target_lang
+        self.assertEqual(resolve_tts_lang("東京駅", "ja")[1], "ja")
+        self.assertEqual(resolve_tts_lang("東京駅", "mixed")[1], "zh")
+        self.assertEqual(resolve_tts_lang("Hello world!", "mixed")[1], "en")
+
 
 if __name__ == "__main__":
     unittest.main()

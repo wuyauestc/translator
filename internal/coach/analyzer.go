@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"echotalk/internal/config"
 )
@@ -161,6 +162,7 @@ type TurnResponse struct {
 
 type ShadowRequest struct {
 	TargetSentence string `json:"targetSentence"`
+	TargetReading  string `json:"targetReading,omitempty"`
 	TargetLang     string `json:"targetLang"`
 	AudioBase64    string `json:"audioBase64"`
 	AudioMime      string `json:"audioMime"`
@@ -839,9 +841,139 @@ Return STRICTLY valid JSON:
 }
 
 var (
-	reEnWordTokens = regexp.MustCompile(`[a-z0-9']+`)
-	reJaStripPunct = regexp.MustCompile(`[\s。、，,！？!?「」『』（）()・…\-\.~〜]+`)
+	reJaStripPunct = regexp.MustCompile(`[\s。、，,．.！？!?「」『』（）()・…\-\~〜'"“”‘’]+`)
+	quoteReplacer  = strings.NewReplacer(
+		"’", "'", "‘", "'", "ʼ", "'", "＇", "'", "`", "'",
+		"“", `"`, "”", `"`, "＂", `"`,
+	)
 )
+
+func normalizeQuotesAndWidth(s string) string {
+	s = quoteReplacer.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		// Fullwidth ASCII -> standard ASCII
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func katakanaToHiragana(s string) []rune {
+	var out []rune
+	for _, r := range s {
+		if r >= 0x30A1 && r <= 0x30F6 {
+			r -= 0x60
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func hasCJKRune(s string) bool {
+	for _, r := range s {
+		if (r >= 0x3040 && r <= 0x30FF) || (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0xFF65 && r <= 0xFF9F) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKanjiRune(r rune) bool {
+	return r >= 0x4E00 && r <= 0x9FFF
+}
+
+func hasKanjiRune(rs []rune) bool {
+	for _, r := range rs {
+		if isKanjiRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func tokenizeWordsUnicode(s string) []string {
+	var tokens []string
+	var cur []rune
+	flush := func() {
+		// Trim leading/trailing apostrophes around words (e.g. 'hello' -> hello) while preserving internal contractions (i'm, don't)
+		for len(cur) > 0 && cur[0] == '\'' {
+			cur = cur[1:]
+		}
+		for len(cur) > 0 && cur[len(cur)-1] == '\'' {
+			cur = cur[:len(cur)-1]
+		}
+		if len(cur) > 0 {
+			tokens = append(tokens, string(cur))
+		}
+		cur = cur[:0]
+	}
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '\'' {
+			// Separate individual CJK characters as distinct tokens so extra Chinese/Japanese words are NEVER ignored!
+			if (r >= 0x3040 && r <= 0x30FF) || (r >= 0x4E00 && r <= 0x9FFF) {
+				flush()
+				tokens = append(tokens, string(r))
+				continue
+			}
+			cur = append(cur, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// kanjiKanaSkeletonCompatible checks whether a Kanji+Kana sequence (e.g. "私は学生です")
+// aligns structurally with a pure-Kana sequence (e.g. "わたしはがくせいです") along all shared Kana anchors.
+func kanjiKanaSkeletonCompatible(withKanji, pureKana []rune) bool {
+	type seg struct {
+		isKanji bool
+		runes   []rune
+	}
+	var segs []seg
+	for _, r := range withKanji {
+		k := isKanjiRune(r)
+		if len(segs) == 0 || segs[len(segs)-1].isKanji != k {
+			segs = append(segs, seg{isKanji: k, runes: []rune{r}})
+		} else {
+			segs[len(segs)-1].runes = append(segs[len(segs)-1].runes, r)
+		}
+	}
+	var match func(si, ki int) bool
+	match = func(si, ki int) bool {
+		if si == len(segs) {
+			return ki == len(pureKana)
+		}
+		cur := segs[si]
+		if !cur.isKanji {
+			need := len(cur.runes)
+			if ki+need > len(pureKana) {
+				return false
+			}
+			for j := 0; j < need; j++ {
+				if pureKana[ki+j] != cur.runes[j] {
+					return false
+				}
+			}
+			return match(si+1, ki+need)
+		}
+		// Each Kanji character corresponds to 1..4 Kana morae
+		minK := len(cur.runes)
+		maxK := len(cur.runes) * 4
+		for take := minK; take <= maxK && ki+take <= len(pureKana); take++ {
+			if match(si+1, ki+take) {
+				return true
+			}
+		}
+		return false
+	}
+	return match(0, 0)
+}
 
 func editDistanceStrings(a, b []string) int {
 	m, n := len(a), len(b)
@@ -888,39 +1020,82 @@ func editDistanceRunes(a, b []rune) int {
 }
 
 // VerifyShadowContentMatch strictly verifies whether the recognized transcript matches the target shadowing text.
-// - Empty transcript -> ("insufficient_evidence", 0) (NEVER passes!)
-// - Short English (<=3 words, e.g. "think" vs "sink") -> requires 100% exact word match!
-// - Longer English (>=4 words) -> requires word-level Levenshtein similarity >= 85%!
-// - Short Japanese (<=5 runes, e.g. "おばあさん" vs "おばさん") -> requires 100% exact rune match!
 func VerifyShadowContentMatch(lang, target, heard string) (string, int) {
-	tRaw := strings.TrimSpace(target)
-	hRaw := strings.TrimSpace(heard)
+	return VerifyShadowContentMatchWithReading(lang, target, "", heard)
+}
+
+// VerifyShadowContentMatchWithReading compares actual spoken transcript against target sentence (+ optional Kana reading):
+// - Empty transcript -> ("insufficient_evidence", 0) (NEVER passes!)
+// - Normalizes curly/straight apostrophes ("I’m fine" == "I'm fine") & Katakana/Hiragana
+// - Rejects extra Chinese/non-target tokens ("我在说 think 这个单词" -> "mismatch")
+// - Uses provided Kana reading for Japanese Kanji equivalence; when no reading is available and Kanji vs Kana differs along compatible Kana anchors, returns "insufficient_evidence" rather than false rejection or unverified certification.
+func VerifyShadowContentMatchWithReading(lang, target, targetReading, heard string) (string, int) {
+	tRaw := strings.TrimSpace(normalizeQuotesAndWidth(target))
+	hRaw := strings.TrimSpace(normalizeQuotesAndWidth(heard))
+	rRaw := strings.TrimSpace(normalizeQuotesAndWidth(targetReading))
 	if tRaw == "" || hRaw == "" {
 		return "insufficient_evidence", 0
 	}
 	if lang == "ja" || hasKana(tRaw) {
-		tRunes := []rune(strings.ToLower(reJaStripPunct.ReplaceAllString(tRaw, "")))
-		hRunes := []rune(strings.ToLower(reJaStripPunct.ReplaceAllString(hRaw, "")))
+		tRunes := katakanaToHiragana(strings.ToLower(reJaStripPunct.ReplaceAllString(tRaw, "")))
+		hRunes := katakanaToHiragana(strings.ToLower(reJaStripPunct.ReplaceAllString(hRaw, "")))
 		if len(tRunes) == 0 || len(hRunes) == 0 {
 			return "insufficient_evidence", 0
 		}
-		dist := editDistanceRunes(tRunes, hRunes)
-		denom := max(len(tRunes), len(hRunes))
-		sim := int(float64(denom-dist) / float64(denom) * 100)
-		if len(tRunes) <= 5 {
-			if dist == 0 {
-				return "matched", 100
+		scorePair := func(ref, got []rune) (string, int) {
+			dist := editDistanceRunes(ref, got)
+			denom := max(len(ref), len(got))
+			sim := int(float64(denom-dist) / float64(denom) * 100)
+			if len(ref) <= 5 {
+				if dist == 0 {
+					return "matched", 100
+				}
+				return "mismatch", sim
+			}
+			if sim >= 85 {
+				return "matched", sim
 			}
 			return "mismatch", sim
 		}
-		if sim >= 85 {
+
+		st, sim := scorePair(tRunes, hRunes)
+		if st == "matched" {
 			return "matched", sim
+		}
+		// Check explicit Kana reading when available (e.g. "私は学生です" with reading "わたしはがくせいです")
+		if rRaw != "" {
+			rRunes := katakanaToHiragana(strings.ToLower(reJaStripPunct.ReplaceAllString(rRaw, "")))
+			if len(rRunes) > 0 && !hasKanjiRune(rRunes) {
+				if rSt, rSim := scorePair(rRunes, hRunes); rSt == "matched" {
+					return "matched", rSim
+				} else if !hasKanjiRune(hRunes) {
+					return "mismatch", rSim
+				}
+			}
+		}
+		// Without an explicit reading dictionary, if one side contains Kanji and the other is pure Kana:
+		// reject incompatible Kana skeletons as mismatch, otherwise report insufficient_evidence honestly.
+		tHasKanji, hHasKanji := hasKanjiRune(tRunes), hasKanjiRune(hRunes)
+		if tHasKanji != hHasKanji {
+			var withK, pureK []rune
+			if tHasKanji {
+				withK, pureK = tRunes, hRunes
+			} else {
+				withK, pureK = hRunes, tRunes
+			}
+			if kanjiKanaSkeletonCompatible(withK, pureK) {
+				return "insufficient_evidence", sim
+			}
 		}
 		return "mismatch", sim
 	}
 
-	tWords := reEnWordTokens.FindAllString(strings.ToLower(tRaw), -1)
-	hWords := reEnWordTokens.FindAllString(strings.ToLower(hRaw), -1)
+	// English shadowing: extra Chinese/Japanese characters in transcript are NEVER ignored!
+	if hasCJKRune(hRaw) && !hasCJKRune(tRaw) {
+		return "mismatch", 0
+	}
+	tWords := tokenizeWordsUnicode(tRaw)
+	hWords := tokenizeWordsUnicode(hRaw)
 	if len(tWords) == 0 || len(hWords) == 0 {
 		return "insufficient_evidence", 0
 	}

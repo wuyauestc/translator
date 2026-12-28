@@ -143,24 +143,27 @@ window.EchoAudio = (function () {
     }
   }
 
-  // Real-time Microphone PCM16 capturer + optional VAD turn clipper
+  // Real-time Microphone PCM16 capturer with single generation token (_gen) owning async lifecycle
   class MicCapture {
     constructor() {
       this.stream = null;
       this.ctx = null;
       this.node = null;
       this.source = null;
+      this.silentGain = null;
       this.sampleRate = 16000;
       this.chunks = [];
       this.active = false;
+      this._gen = 0;
     }
 
     async start({ targetSampleRate = 16000, onPCM, onRMS } = {}) {
       this.stop();
+      const myGen = ++this._gen;
       this.sampleRate = targetSampleRate;
       this.chunks = [];
 
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
@@ -169,26 +172,45 @@ window.EchoAudio = (function () {
           channelCount: 1
         }
       });
+      if (myGen !== this._gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      this.stream = stream;
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AudioCtx();
-      if (this.ctx.state === 'suspended') {
-        await this.ctx.resume().catch(() => {});
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => {});
       }
-      this.source = this.ctx.createMediaStreamSource(this.stream);
-      this.silentGain = this.ctx.createGain();
+      if (myGen !== this._gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        if (this.stream === stream) this.stream = null;
+        ctx.close().catch(() => {});
+        return false;
+      }
+      this.ctx = ctx;
+      this.source = ctx.createMediaStreamSource(stream);
+      this.silentGain = ctx.createGain();
       this.silentGain.gain.value = 0;
-      this.silentGain.connect(this.ctx.destination);
+      this.silentGain.connect(ctx.destination);
       this.active = true;
 
-      if (this.ctx.audioWorklet) {
+      if (ctx.audioWorklet) {
         try {
-          await this.ctx.audioWorklet.addModule('/pcm-worklet.js');
-          this.node = new AudioWorkletNode(this.ctx, 'echotalk-pcm-processor', {
+          await ctx.audioWorklet.addModule('/pcm-worklet.js');
+          if (myGen !== this._gen || !this.active) {
+            stream.getTracks().forEach((t) => t.stop());
+            if (this.stream === stream) this.stream = null;
+            ctx.close().catch(() => {});
+            if (this.ctx === ctx) this.ctx = null;
+            return false;
+          }
+          this.node = new AudioWorkletNode(ctx, 'echotalk-pcm-processor', {
             processorOptions: { targetSampleRate }
           });
           this.node.port.onmessage = (ev) => {
-            if (!this.active) return;
+            if (!this.active || myGen !== this._gen) return;
             const int16 = new Int16Array(ev.data.pcm);
             this.chunks.push(int16);
             const meta = {
@@ -201,18 +223,25 @@ window.EchoAudio = (function () {
           };
           this.source.connect(this.node);
           this.node.connect(this.silentGain);
-          return;
+          return true;
         } catch (_) {
+          if (myGen !== this._gen || !this.active) {
+            stream.getTracks().forEach((t) => t.stop());
+            if (this.stream === stream) this.stream = null;
+            ctx.close().catch(() => {});
+            if (this.ctx === ctx) this.ctx = null;
+            return false;
+          }
           // Fall back to ScriptProcessor below
         }
       }
 
       // ScriptProcessor fallback (Safari/older engines)
-      const ratio = this.ctx.sampleRate / targetSampleRate;
+      const ratio = ctx.sampleRate / targetSampleRate;
       let phase = 0;
-      this.node = this.ctx.createScriptProcessor(4096, 1, 1);
+      this.node = ctx.createScriptProcessor(4096, 1, 1);
       this.node.onaudioprocess = (ev) => {
-        if (!this.active) return;
+        if (!this.active || myGen !== this._gen) return;
         const ch = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
         let peak = 0;
@@ -244,6 +273,7 @@ window.EchoAudio = (function () {
       };
       this.source.connect(this.node);
       this.node.connect(this.silentGain);
+      return true;
     }
 
     flushRecordedWAV() {
@@ -254,6 +284,7 @@ window.EchoAudio = (function () {
     }
 
     stop() {
+      this._gen++;
       this.active = false;
       const wav = this.chunks.length > 0 ? encodeWAV(this.chunks, this.sampleRate) : null;
       this.chunks = [];
@@ -281,10 +312,12 @@ window.EchoAudio = (function () {
     }
   }
 
-  // Broadcast TTS player with pitch-preserved slow speed, WebAudio autoplay-expiration rescue & strict offline guard
+  // Broadcast TTS player with single playback sequence (ttsPlaySeq) + AbortController lifecycle
   let activeAudioEl = null;
   let activeWebAudioSrc = null;
   let ttsAudioCtx = null;
+  let ttsPlaySeq = 0;
+  let ttsAbortCtrl = null;
   let globalOfflineStrict = false;
 
   function unlockTTS() {
@@ -309,6 +342,11 @@ window.EchoAudio = (function () {
   }
 
   function stopTTS() {
+    ttsPlaySeq++;
+    if (ttsAbortCtrl) {
+      try { ttsAbortCtrl.abort(); } catch (_) {}
+      ttsAbortCtrl = null;
+    }
     if (activeWebAudioSrc) {
       try { activeWebAudioSrc.stop(); } catch (_) {}
       activeWebAudioSrc = null;
@@ -320,14 +358,20 @@ window.EchoAudio = (function () {
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   }
 
-  async function playUrlViaWebAudio(url, finalRate) {
+  async function playUrlViaWebAudio(url, finalRate, mySeq, signal) {
     unlockTTS();
     if (!ttsAudioCtx) throw new Error('no AudioContext');
-    const resp = await fetch(url);
+    const resp = await fetch(url, { signal });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const arr = await resp.arrayBuffer();
+    if (mySeq !== ttsPlaySeq || signal.aborted) return false;
     const buf = await ttsAudioCtx.decodeAudioData(arr);
+    if (mySeq !== ttsPlaySeq || signal.aborted) return false;
     await new Promise((resolve) => {
+      if (mySeq !== ttsPlaySeq || signal.aborted) {
+        resolve();
+        return;
+      }
       const src = ttsAudioCtx.createBufferSource();
       src.buffer = buf;
       src.playbackRate.value = finalRate;
@@ -339,13 +383,17 @@ window.EchoAudio = (function () {
       };
       src.start(0);
     });
+    return mySeq === ttsPlaySeq && !signal.aborted;
   }
 
   async function speakTTS({ text, lang = 'en', accent = 'us', rate = 1.0, slow = false, offlineStrict } = {}) {
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, reason: 'empty' };
     stopTTS();
-    const strict = typeof offlineStrict === 'boolean' ? offlineStrict : globalOfflineStrict;
+    const mySeq = ++ttsPlaySeq;
+    const ctrl = new AbortController();
+    ttsAbortCtrl = ctrl;
+    const isStrictNow = () => (offlineStrict === true) || (offlineStrict === undefined && globalOfflineStrict) || globalOfflineStrict;
     const finalRate = slow ? Math.max(0.68, Number((rate * 0.75).toFixed(2))) : rate;
     const url = `/api/tts?lang=${encodeURIComponent(lang)}&accent=${encodeURIComponent(accent)}&text=${encodeURIComponent(clean.slice(0, 320))}`;
     try {
@@ -359,26 +407,42 @@ window.EchoAudio = (function () {
         audio.onerror = () => reject(new Error('tts play error'));
         audio.play().catch(reject);
       });
+      if (mySeq !== ttsPlaySeq || ctrl.signal.aborted) {
+        try { audio.pause(); } catch (_) {}
+        return { ok: false, cancelled: true, reason: 'stopped' };
+      }
       return { ok: true, backend: 'api-tts' };
     } catch (err) {
+      if (mySeq !== ttsPlaySeq || ctrl.signal.aborted) {
+        return { ok: false, cancelled: true, reason: 'stopped' };
+      }
       // Rescue delayed auto-play replies (e.g. after 6-8s local LLM turn) when browser blocks HTMLAudioElement with NotAllowedError!
       if (err && err.name === 'NotAllowedError') {
         try {
-          await playUrlViaWebAudio(url, finalRate);
-          return { ok: true, backend: 'api-tts-webaudio' };
+          const played = await playUrlViaWebAudio(url, finalRate, mySeq, ctrl.signal);
+          if (played) return { ok: true, backend: 'api-tts-webaudio' };
+          if (mySeq !== ttsPlaySeq || ctrl.signal.aborted) {
+            return { ok: false, cancelled: true, reason: 'stopped' };
+          }
         } catch (_) {}
       }
     }
 
-    // Phase 2.5 Strict Offline Anti-Leakage:
-    // Under OfflineStrict, NEVER fall back to browser speechSynthesis cloud/non-local voices!
-    // (Local Go /api/tts already uses local-kokoro -> offline macOS `say` directly.)
-    if (strict) {
+    if (mySeq !== ttsPlaySeq || ctrl.signal.aborted) {
+      return { ok: false, cancelled: true, reason: 'stopped' };
+    }
+
+    // Re-evaluate live OfflineStrict state AFTER awaits so turning on strict offline mid-flight NEVER falls back to browser speechSynthesis!
+    if (isStrictNow()) {
       return { ok: false, blockedOffline: true, reason: 'offline_strict_no_browser_fallback' };
     }
 
     if ('speechSynthesis' in window) {
       await new Promise((resolve) => {
+        if (mySeq !== ttsPlaySeq || isStrictNow()) {
+          resolve();
+          return;
+        }
         const u = new SpeechSynthesisUtterance(clean.slice(0, 320));
         u.lang = lang === 'ja' ? 'ja-JP' : (accent === 'uk' ? 'en-GB' : 'en-US');
         u.rate = finalRate;

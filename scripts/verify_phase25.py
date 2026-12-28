@@ -34,6 +34,8 @@ import soundfile as sf
 import websockets
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "local-engine"))
+from asr_eval import evaluate_asr_case, summarize_asr_corpus  # noqa: E402
 GO_BIN = ROOT / "dist" / "echotalk"
 LOCAL_ENGINE_URL = os.environ.get("ECHOTALK_LOCAL_URL", "http://127.0.0.1:3891")
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -594,6 +596,7 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
     ]
 
     results = []
+    eval_cases = []
     en_zh_exact = 0
     en_zh_detected = 0
     ja_zh_exact = 0
@@ -614,6 +617,8 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
         heard = data.get("verbatimTranscript", "")
         has_zh = bool(data.get("hasChineseBridge"))
         segs = data.get("segments", [])
+        ev_case = evaluate_asr_case(group, expected, parts, zh_key, heard)
+        eval_cases.append(ev_case)
         # STRICT non-gameable metric: exact target Chinese phrase must appear verbatim!
         exact_retained = bool(zh_key and (zh_key in heard))
         if group == "en_zh":
@@ -638,16 +643,23 @@ def run_independent_11_sentence_benchmark() -> dict[str, Any]:
             "verbatim": heard,
             "hasChineseBridge": has_zh,
             "exactTargetBridgeRetained": exact_retained if group != "pure_ja" else None,
+            "zhMatchTier": ev_case["zhMatchTier"],
+            "enContextWER": ev_case["enContextWER"],
+            "jaContextCER": ev_case["jaContextCER"],
+            "pureJaCER": ev_case["pureJaCER"],
+            "errorTypes": ev_case["errorTypes"],
             "falsePositiveZH": has_zh if group == "pure_ja" else None,
             "latencyMs": data.get("latencyMs", 0),
             "segments": [(s["text"], s["lang"], s["uncertain"]) for s in segs],
         })
 
+    ref_integrity = summarize_asr_corpus(eval_cases)
     return {
         "enZhExactCount": en_zh_exact,
         "jaZhExactCount": ja_zh_exact,
         "pureJaFpCount": pure_ja_fp,
         "pureJaNonEmptyCount": pure_ja_nonempty,
+        "referenceIntegrity": ref_integrity,
         "enZhExactTargetRetention": f"{en_zh_exact}/4 ({en_zh_exact * 25}%)",
         "enZhAnyBridgeDetected": f"{en_zh_detected}/4 ({en_zh_detected * 25}%)",
         "jaZhExactTargetRetention": f"{ja_zh_exact}/4 ({ja_zh_exact * 25}%)",
@@ -826,6 +838,7 @@ async def main() -> int:
         assert bench_res["pureJaNonEmptyCount"] == 9, f"Empty ASR output on pure JA controls: {bench_res['pureJaNonEmptyCount']}/9"
         assert bench_res["enZhExactCount"] >= 2, f"EN+ZH exact target retention fell below minimum floor (2/4): {bench_res['enZhExactTargetRetention']}"
         assert bench_res["jaZhExactCount"] >= 1, f"JA+ZH exact target retention fell below baseline floor (1/4): {bench_res['jaZhExactTargetRetention']}"
+        assert bench_res["referenceIntegrity"]["integrityGatePassed"], f"ASR reference WER/CER integrity gate failed: {bench_res['referenceIntegrity']}"
 
         # 4. [REAL M5 HARDWARE] Live WS T0->T6 Latency (PTT + Hands-Free) + Barge-In + 4K Token Cap + Memory/Swap
         net_monitor.set_stage("stage4_live_ws")

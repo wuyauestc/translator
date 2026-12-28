@@ -14,6 +14,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +28,29 @@ RE_KANA = re.compile(r"[\u3040-\u30FF]")
 RE_CJK = re.compile(r"[\u4E00-\u9FFF]")
 
 
+def resolve_tts_lang(text: str, target_lang: str = "en") -> tuple[str, str]:
+    """
+    Normalize Unicode width/halfwidth-katakana (NFKC, e.g. 'ﾊｼ' -> 'ハシ') and route to a single
+    coherent local voice language without hardcoded Kanji wordlists:
+      - Kana present -> 'ja'
+      - Shared CJK Han without Kana -> follows context target_lang ('ja' when practicing Japanese, else 'zh')
+      - Otherwise -> 'zh' if target_lang is Chinese and no Latin letters, else 'en'
+    """
+    clean = unicodedata.normalize("NFKC", (text or "").strip())
+    if not clean:
+        return "", "en"
+    if RE_KANA.search(clean):
+        return clean, "ja"
+    if RE_CJK.search(clean):
+        return clean, ("ja" if target_lang == "ja" else "zh")
+    if target_lang in ("zh", "zh-CN") and not re.search(r"[A-Za-z]", clean):
+        return clean, "zh"
+    return clean, "en"
+
+
 class LocalTTSEngine:
+    resolve_tts_lang = staticmethod(resolve_tts_lang)
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._kokoro = None
@@ -61,21 +84,11 @@ class LocalTTSEngine:
         self, text: str, lang: str = "en", accent: str = "us", voice: str = ""
     ) -> tuple[np.ndarray, int, str]:
         """Return (int16_samples, sample_rate, actual_backend) completely offline."""
-        clean = (text or "").strip()
+        clean, eff_lang = resolve_tts_lang(text, lang)
         if not clean:
             return np.zeros(0, dtype=np.int16), 24000, "none"
 
         kokoro = self._ensure_kokoro()
-        # Phase 2.5+ Honesty & CJK Safety Fix:
-        # kokoro-onnx's bundled espeak-ng phonemizer lacks Japanese/Chinese CJK G2P (reads CJK glyphs aloud as "Chinese letter").
-        # Detect actual script so mixed/Chinese/Japanese utterances NEVER go to en-us Kokoro:
-        if RE_KANA.search(clean):
-            eff_lang = "ja"
-        elif RE_CJK.search(clean):
-            eff_lang = "ja" if lang == "ja" else "zh"
-        else:
-            eff_lang = "en" if lang in ("", "en", "mixed") else lang
-
         if kokoro is not None and eff_lang == "en":
             try:
                 if accent == "uk":

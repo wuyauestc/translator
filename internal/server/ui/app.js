@@ -53,27 +53,18 @@
     if (!signal || typeof signal !== 'object') return;
     if (settings && signal.revision && settings.revision && signal.revision <= settings.revision) return;
     try {
-      // Pull redacted settings from server (API keys stripped on wire, preserved in local form inputs)
-      const res = await api('/api/settings?redact=1');
+      // Server always returns redacted settings (hasKey booleans only, zero raw API keys on wire)
+      const res = await api('/api/settings');
       if (!res.settings) return;
       const incoming = res.settings;
       const becameOffline = !isOfflineStrictActive() && Boolean(incoming.offlineStrict || incoming.engine === 'local');
 
-      // Preserve existing in-memory key strings so Settings tab inputs aren't wiped by redacted sync
-      const merged = {
-        ...incoming,
-        gemini: { ...incoming.gemini, apiKey: settings?.gemini?.apiKey || '' },
-        openai: { ...incoming.openai, apiKey: settings?.openai?.apiKey || '' },
-        deepseek: { ...incoming.deepseek, apiKey: settings?.deepseek?.apiKey || '' }
-      };
-
-      // Phase 2.5.2 P0-1: Keep call `mode` per-tab whenever this tab has an active voice session!
-      // NEVER hide the End Call UI while a microphone or Live WebSocket is active!
+      // Keep call `mode` per-tab whenever this tab has an active voice session!
       const preserveLocalCallMode = (isLiveConnected || isRecordingTurn) && !becameOffline;
       const localModeSnapshot = mode;
 
       liveReady = Boolean(res.liveReady);
-      populateSettings(merged);
+      populateSettings(incoming);
       if (preserveLocalCallMode) {
         mode = localModeSnapshot;
         settings.mode = localModeSnapshot;
@@ -119,12 +110,10 @@
       try { shadowRecog.stop(); } catch (_) {}
       shadowRecog = null;
     }
-    if (isRecordingTurn) {
-      isRecordingTurn = false;
-      $('btn-voice-main')?.classList.remove('recording');
-      if ($('orb-icon')) $('orb-icon').textContent = '🎙';
-      mic.stop();
-    }
+    isRecordingTurn = false;
+    $('btn-voice-main')?.classList.remove('recording');
+    if ($('orb-icon')) $('orb-icon').textContent = '🎙';
+    mic.stop();
   }
 
   // Voice runtime state
@@ -277,7 +266,7 @@
     if (name === 'archive') loadReflections();
     if (name === 'settings') {
       checkLocalEngineStatus(true);
-      if (!settings?.offlineStrict && settings?.gemini?.apiKey && !switchView._fetchedGemini) {
+      if (!settings?.offlineStrict && (settings?.gemini?.hasKey || $('set-gemini-key')?.value.trim()) && !switchView._fetchedGemini) {
         switchView._fetchedGemini = true;
         fetchGeminiModels(true);
       }
@@ -344,7 +333,7 @@
     } else {
       const holdBtn = $('btn-live-ptt-hold');
       if (holdBtn) holdBtn.hidden = true;
-      const hasAudioKey = Boolean(settings?.gemini?.apiKey || settings?.openai?.apiKey);
+      const hasAudioKey = Boolean(settings?.gemini?.hasKey || settings?.openai?.hasKey);
       banner.innerHTML = isOffline
         ? `<span>🛡 纯离线精听模式：全程本机 MLX-Whisper + Praat F0 声学测量 + 本地智者剖析（零外网请求）</span>`
         : (hasAudioKey
@@ -1054,13 +1043,18 @@
     $('live-interim').hidden = false;
     $('live-interim').textContent = '正在聆听…';
     try {
-      await mic.start({
+      const started = await mic.start({
         targetSampleRate: 16000,
         onRMS: (rms) => {
           animateOrb(rms);
           updateMicMeter(rms, rms >= noiseGateThreshold);
         }
       });
+      if (started === false || mode !== 'turn') {
+        if (mode !== 'turn') mic.stop();
+        $('live-interim').hidden = true;
+        return;
+      }
       isRecordingTurn = true;
       $('btn-voice-main').classList.add('recording');
       $('orb-icon').textContent = '⏹';
@@ -1212,16 +1206,22 @@
       if (mySessionSeq !== liveSessionSeq || liveWS !== ws) return;
       const msg = JSON.parse(ev.data);
       if (msg.type === 'ready') {
+        if (mode !== 'live' || mySessionSeq !== liveSessionSeq || liveWS !== ws) {
+          stopLiveSession();
+          return;
+        }
         isLiveConnected = true;
         $('btn-voice-main').classList.add('live-on');
         $('orb-icon').textContent = '📞';
         updateModeBanner();
+        if (!isLiveConnected || mySessionSeq !== liveSessionSeq || liveWS !== ws) return;
         toast(`已接通 ${msg.provider === 'local' ? '🛡 本机纯离线 MLX' : (msg.provider === 'gemini' ? 'Gemini Live' : 'OpenAI Realtime')}（${msg.model || ''}）实时语音！`);
 
         try {
-          await mic.start({
+          const started = await mic.start({
             targetSampleRate: msg.inputSampleRate || 16000,
             onPCM: (int16, _b64, rms) => {
+              if (!isLiveConnected || mySessionSeq !== liveSessionSeq || liveWS !== ws) return;
               const pttRequired = Boolean($('chk-live-ptt')?.checked);
               const effThresh = liveAiSpeaking ? Math.min(0.095, noiseGateThreshold * 1.45) : noiseGateThreshold;
 
@@ -1365,6 +1365,11 @@
               }
             }
           });
+          if (started === false) return;
+          if (!isLiveConnected || mySessionSeq !== liveSessionSeq || liveWS !== ws) {
+            if (mySessionSeq === liveSessionSeq) mic.stop();
+            return;
+          }
         } catch (micErr) {
           toast(`麦克风开启失败：${micErr.message}`);
           stopLiveSession();
@@ -1564,8 +1569,10 @@
   }
 
   // ---------- Dedicated Shadowing & Reformulation Modal ----------
-  function openShadowModal(text, sub, lang, reformulateTargets = []) {
-    shadowTarget = { text, sub, lang: lang === 'ja' ? 'ja' : 'en', reformulateTargets };
+  function openShadowModal(text, sub, lang, reformulateTargets = [], reading = '') {
+    const cleanSub = String(sub || '').trim();
+    const inferredReading = reading || ((lang === 'ja' && /^[ぁ-んァ-ヶー・\s。、！？!?]+$/u.test(cleanSub)) ? cleanSub : '');
+    shadowTarget = { text, sub, reading: inferredReading, lang: lang === 'ja' ? 'ja' : 'en', reformulateTargets };
     $('shadow-ref-text').textContent = text;
     $('shadow-ref-sub').textContent = sub || '';
     $('shadow-result').hidden = true;
@@ -1573,11 +1580,9 @@
   }
 
   function closeShadowModal() {
-    if (shadowRecording) {
-      shadowRecording = false;
-      shadowMic.stop();
-      if (shadowRecog) { try { shadowRecog.stop(); } catch (_) {} }
-    }
+    shadowRecording = false;
+    shadowMic.stop();
+    if (shadowRecog) { try { shadowRecog.stop(); } catch (_) {} shadowRecog = null; }
     $('shadow-modal').hidden = true;
   }
 
@@ -1586,7 +1591,11 @@
     if (!shadowRecording) {
       stopTTS();
       shadowTranscript = '';
-      await shadowMic.start({ targetSampleRate: 16000 });
+      const started = await shadowMic.start({ targetSampleRate: 16000 });
+      if (started === false || $('shadow-modal').hidden) {
+        if ($('shadow-modal').hidden) shadowMic.stop();
+        return;
+      }
       shadowRecording = true;
       btn.textContent = '⏹ 点击结束并评分';
       shadowRecog = startBrowserRecognition((t) => { shadowTranscript = t; });
@@ -1607,6 +1616,7 @@
         method: 'POST',
         body: JSON.stringify({
           targetSentence: shadowTarget.text,
+          targetReading: shadowTarget.reading || '',
           targetLang: shadowTarget.lang,
           audioBase64: wav.base64,
           audioMime: 'audio/wav',
@@ -1760,7 +1770,7 @@
   async function fetchGeminiModels(silent = false) {
     const st = $('gemini-models-status');
     const key = $('set-gemini-key').value.trim();
-    if (!key) {
+    if (!key && !settings?.gemini?.hasKey) {
       if (!silent) {
         st.style.color = 'var(--rose)';
         st.textContent = '请先填写 Gemini API Key，再点拉取可用模型';
@@ -1794,6 +1804,18 @@
     }
   }
 
+  function syncKeyInputUI(inputId, wrapId, chkId, hasKey, defaultPlaceholder) {
+    const inp = $(inputId);
+    const wrap = $(wrapId);
+    const chk = $(chkId);
+    if (inp) {
+      inp.value = '';
+      inp.placeholder = hasKey ? '✓ 已保存密钥（留空保持不变，输入新值可替换）' : defaultPlaceholder;
+    }
+    if (chk) chk.checked = false;
+    if (wrap) wrap.hidden = !hasKey;
+  }
+
   // ---------- Settings ----------
   function populateSettings(cfg, detectedProxy) {
     settings = cfg;
@@ -1812,7 +1834,7 @@
     if ($('set-local-whisper')) $('set-local-whisper').value = cfg.local?.whisperModel || 'mlx-community/whisper-large-v3-turbo';
     if ($('set-local-url')) $('set-local-url').value = cfg.local?.baseUrl || 'http://127.0.0.1:3891';
     if ($('set-local-voice-en')) $('set-local-voice-en').value = cfg.local?.ttsVoiceEn || 'af_heart';
-    $('set-gemini-key').value = cfg.gemini?.apiKey || '';
+    syncKeyInputUI('set-gemini-key', 'wrap-clear-gemini-key', 'chk-clear-gemini-key', Boolean(cfg.gemini?.hasKey), 'AIza...');
     $('set-gemini-live').value = cfg.gemini?.liveModel || 'gemini-4-live';
     $('set-gemini-coach').value = cfg.gemini?.coachModel || 'gemini-3.8-flash';
     $('set-gemini-voice').value = cfg.gemini?.voice || 'Aoede';
@@ -1831,24 +1853,29 @@
       { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' }
     ]);
 
-    $('set-openai-key').value = cfg.openai?.apiKey || '';
+    syncKeyInputUI('set-openai-key', 'wrap-clear-openai-key', 'chk-clear-openai-key', Boolean(cfg.openai?.hasKey), 'sk-...');
     $('set-openai-url').value = cfg.openai?.baseUrl || 'https://api.openai.com/v1';
     $('set-openai-rt').value = cfg.openai?.realtimeModel || 'gpt-4o-realtime-preview';
     $('set-openai-voice').value = cfg.openai?.voice || 'coral';
 
-    $('set-deepseek-key').value = cfg.deepseek?.apiKey || '';
+    syncKeyInputUI('set-deepseek-key', 'wrap-clear-deepseek-key', 'chk-clear-deepseek-key', Boolean(cfg.deepseek?.hasKey), 'sk-...');
     $('set-deepseek-model').value = cfg.deepseek?.model || 'deepseek-chat';
     $('set-deepseek-url').value = cfg.deepseek?.baseUrl || 'https://api.deepseek.com/v1';
 
     $('set-accent').value = cfg.englishAccent || 'us';
     $('set-rate').value = String(cfg.speechRate || 1);
     $('set-proxy').value = cfg.proxyUrl || '';
-    $('proxy-info').textContent = detectedProxy
-      ? `已自动检测到系统代理：${detectedProxy}`
-      : '当前未检测到系统代理（直连模式）';
+    if (detectedProxy !== undefined) {
+      $('proxy-info').textContent = detectedProxy
+        ? `已自动检测到系统代理：${detectedProxy}`
+        : '当前未检测到系统代理（直连模式）';
+    }
   }
 
   function collectSettings() {
+    const gemKey = $('set-gemini-key').value.trim();
+    const oaiKey = $('set-openai-key').value.trim();
+    const dsKey = $('set-deepseek-key').value.trim();
     return {
       ...settings,
       revision: settings?.revision || 1,
@@ -1871,20 +1898,23 @@
         autoStart: true
       },
       gemini: {
-        apiKey: $('set-gemini-key').value.trim(),
+        apiKey: gemKey,
+        clearKey: Boolean(!gemKey && $('chk-clear-gemini-key')?.checked),
         liveModel: $('set-gemini-live').value.trim() || 'gemini-4-live',
         coachModel: $('set-gemini-coach').value.trim() || 'gemini-3.8-flash',
         voice: $('set-gemini-voice').value
       },
       openai: {
-        apiKey: $('set-openai-key').value.trim(),
+        apiKey: oaiKey,
+        clearKey: Boolean(!oaiKey && $('chk-clear-openai-key')?.checked),
         baseUrl: $('set-openai-url').value.trim() || 'https://api.openai.com/v1',
         realtimeModel: $('set-openai-rt').value.trim() || 'gpt-4o-realtime-preview',
         coachModel: settings?.openai?.coachModel || 'gpt-4o-mini',
         voice: $('set-openai-voice').value
       },
       deepseek: {
-        apiKey: $('set-deepseek-key').value.trim(),
+        apiKey: dsKey,
+        clearKey: Boolean(!dsKey && $('chk-clear-deepseek-key')?.checked),
         baseUrl: $('set-deepseek-url').value.trim() || 'https://api.deepseek.com/v1',
         model: $('set-deepseek-model').value.trim() || 'deepseek-chat'
       }
@@ -1919,9 +1949,15 @@
     }
     try {
       const res = await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
-      settings = res.settings;
-      syncOfflineAudioGuard();
-      // Phase 2.5.1 Anti-Leakage: switching into OfflineStrict IMMEDIATELY kills active cloud WS & browser STT!
+      const localModeSnapshot = mode;
+      const preserveLocalCallMode = isLiveConnected || isRecordingTurn;
+      populateSettings(res.settings);
+      if (preserveLocalCallMode) {
+        mode = localModeSnapshot;
+        settings.mode = localModeSnapshot;
+        document.querySelectorAll('#mode-pills .mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+      }
+      // Switching into OfflineStrict IMMEDIATELY kills active cloud WS & browser STT!
       if (!prevOffline && isOfflineStrictActive()) {
         teardownActiveCloudOrBrowserAudio();
       }
@@ -2107,10 +2143,8 @@
   }
 
   function abortActiveDrillRecording() {
-    if (drillRecording) {
-      drillRecording = false;
-      try { drillMic.stop(); } catch (_) {}
-    }
+    drillRecording = false;
+    try { drillMic.stop(); } catch (_) {}
   }
 
   function resetDrillSpeakingState(drill) {
@@ -2278,12 +2312,16 @@
       const btn = e.currentTarget;
       if (!drillRecording) {
         // Phase 2.5.2 P1-1: Starting a new take on the SAME word immediately invalidates any in-flight earlier analysis!
-        drillContextSeq++;
+        const myRecSeq = ++drillContextSeq;
         resetDrillSpeakingState(drill);
         if ($('dr-speaking-state-pill')) $('dr-speaking-state-pill').innerHTML = formatDrillSpeakingBadge();
         stopTTS();
         try {
-          await drillMic.start({ targetSampleRate: 16000 });
+          const started = await drillMic.start({ targetSampleRate: 16000 });
+          if (started === false || myRecSeq !== drillContextSeq) {
+            if (myRecSeq === drillContextSeq) drillMic.stop();
+            return;
+          }
           drillRecording = true;
           btn.textContent = '⏹ 结束录音并绘制 F0 曲线';
         } catch (err) {
