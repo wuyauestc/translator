@@ -64,22 +64,12 @@ def _longest_common_substr(a: str, b: str) -> str:
 
 
 def extract_consensus_mandarin(orig_ja: str, sv_zh_raw: str, qwen_raw: str) -> str | None:
-    """
-    Minimal Strict Cross-Architecture Consensus (Phase 2.6.1 P0-1 Default):
-      - Extracts the complete Han sequence from SenseVoice-ZH and Qwen3-ASR.
-      - Requires full ordered equality after 1-to-1 Traditional->Simplified glyph folding (`len >= 2`).
-      - Never uses unordered character-set overlap, never truncates prefixes/suffixes (which could strip
-        negations like '不'), and never falls back to a single model when the two disagree.
-    """
-    sv_han = "".join(RE_HAN_RUN.findall(sv_zh_raw))
-    q_han = "".join(RE_HAN_RUN.findall(qwen_raw))
-    if not sv_han or not q_han:
+    """Compare intact candidates, keeping digits, letters, signs and internal punctuation."""
+    sv = sv_zh_raw.strip().rstrip("、。，,！？!?.；;").rstrip()
+    q = qwen_raw.strip().rstrip("、。，,！？!?.；;").rstrip()
+    if len("".join(RE_HAN_RUN.findall(q))) < 2:
         return None
-    sv_norm = sv_han.translate(MINI_TRAD_TO_SIMP)
-    q_norm = q_han.translate(MINI_TRAD_TO_SIMP)
-    if len(q_norm) < 2 or sv_norm != q_norm:
-        return None
-    return q_han
+    return q if sv.translate(MINI_TRAD_TO_SIMP) == q.translate(MINI_TRAD_TO_SIMP) else None
 
 
 def extract_legacy_consensus_mandarin(orig_ja: str, sv_zh_raw: str, qwen_raw: str) -> str | None:
@@ -401,8 +391,8 @@ class HybridASREngine:
                 c_end = c_start + len(span_txt)
                 out_pieces.append(span_txt)
                 char_cursor = c_end
-                # If both models saw Chinese/Mandarin evidence or disagreed on a suspect slot, mark uncertain & non-scorable!
-                is_disputed_zh = bool(suspect and (q_lang == "Chinese" or (m_zh > m_ja and len(sv_han) >= 2)))
+                # Every probed slot without consensus stays out of pronunciation scoring.
+                is_disputed_zh = suspect
                 is_uncertain_slot = bool(is_disputed_zh or min_pja < 0.75)
                 src_tag = "disputed_code_switch" if is_disputed_zh else "low_conf_ja_ctc"
                 if suspect:
@@ -428,7 +418,7 @@ class HybridASREngine:
                     "source": src_tag,
                     "boundaryKind": "ctc_approx_window",
                     "jaCandidate": span_txt,
-                    "zhCandidate": qtxt or sv_zh_txt if suspect else "",
+                    "zhCandidate": qtxt if q_lang == "Chinese" and qtxt else (sv_zh_txt if suspect else ""),
                     "uncertain": is_uncertain_slot,
                     "scorable": not is_uncertain_slot,
                 })

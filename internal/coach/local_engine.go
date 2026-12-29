@@ -350,8 +350,7 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 	out.EngineUsed = engine
 	out.Acoustic = acoustic
 	out.LanguageSegments = asrSegs
-	// P0-3: Programmatically enforce non-scorable / uncertain segment boundaries in Go!
-	// Any pronunciation critique targeting a Chinese or uncertain code-switch region (and absent from scorable target spans) is stripped.
+	// Only the scored transcript itself can anchor a pronunciation issue.
 	if len(asrSegs) > 0 && len(out.PronunciationIssues) > 0 {
 		filtered := make([]PronunciationIssue, 0, len(out.PronunciationIssues))
 		for _, iss := range out.PronunciationIssues {
@@ -359,21 +358,12 @@ func (a *Analyzer) analyzeWithLocal(ctx context.Context, req TurnRequest, cfg co
 			if w == "" {
 				continue
 			}
-			inScorable := false
-			inNonScorable := false
 			for _, seg := range asrSegs {
-				if strings.Contains(seg.Text, w) || (seg.JaCandidate != "" && strings.Contains(seg.JaCandidate, w)) || (seg.ZhCandidate != "" && strings.Contains(seg.ZhCandidate, w)) {
-					if seg.Scorable && !seg.Uncertain && seg.Lang != "zh" && seg.Lang != "uncertain" && seg.Lang != "mixed" {
-						inScorable = true
-					} else {
-						inNonScorable = true
-					}
+				if seg.Scorable && !seg.Uncertain && (seg.Lang == "ja" || seg.Lang == "en") && strings.Contains(seg.Text, w) {
+					filtered = append(filtered, iss)
+					break
 				}
 			}
-			if inNonScorable && !inScorable {
-				continue
-			}
-			filtered = append(filtered, iss)
 		}
 		out.PronunciationIssues = filtered
 	}

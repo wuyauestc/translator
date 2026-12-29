@@ -1372,7 +1372,7 @@
               } else if (liveSpeechActive) {
                 liveSilenceFrames++;
                 const finalizeFrames = pttRequired ? 2 : 6;
-                if (liveSilenceFrames >= finalizeFrames) {
+                if (sessionProvider === 'local' ? !liveSentSpeechInTurn : liveSilenceFrames >= finalizeFrames) {
                   const activeFrames = liveSpeechFrames;
                   const chunks = liveVoiceChunks;
                   const finSeq = activeTrackBSeq;
@@ -1557,9 +1557,9 @@
   async function runTrackBCoach(wav, transcriptHint, targetUserMsg, existingAudioUrl, liveTurnId = '') {
     const audioUrl = existingAudioUrl || URL.createObjectURL(wav.blob);
     const panel = $('coach-panel');
+    const statusCard = document.createElement('div');
     if (panel) {
       panel.querySelector('#trackb-status')?.remove();
-      const statusCard = document.createElement('div');
       statusCard.id = 'trackb-status';
       statusCard.className = 'coach-card';
       statusCard.innerHTML = '<div class="muted">🎧 正在听音逐词分析你刚说的话…</div>';
@@ -1607,11 +1607,10 @@
         bubble._placeholder = false;
       }
       renderMessages();
-      renderCoachCard(res.result, audioUrl);
+      if (statusCard.isConnected) renderCoachCard(res.result, audioUrl);
     } catch (err) {
-      const st = $('trackb-status');
-      if (st) {
-        st.innerHTML = `<div style="color:var(--amber);font-size:12.5px;">⚠ 侧栏纠音暂未完成：${esc(err?.message || '请求超时')}（不影响左侧实时语音对话）</div>`;
+      if (statusCard.isConnected) {
+        statusCard.innerHTML = `<div style="color:var(--amber);font-size:12.5px;">⚠ 侧栏纠音暂未完成：${esc(err?.message || '请求超时')}（不影响左侧实时语音对话）</div>`;
       }
       if (targetUserMsg && targetUserMsg._placeholder) {
         targetUserMsg.text = transcriptHint || '🎙 [语音已发送]';

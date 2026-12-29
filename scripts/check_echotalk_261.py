@@ -118,12 +118,19 @@ async def main() -> int:
     asr_calls: list[dict[str, Any]] = []
     acoustic_calls: list[int] = []
     coach_llm_ShouldFail = [False]
+    delayed_coach_target = ["Slow Turn A."]
     scripted_transcripts = [
         "Turn one mixed 早起.",
         "Turn two mixed 外卖.",
         "Turn three mixed 加班.",
         "Turn four sidecar fail test.",
+        "Turn mode independent check.",
         "Shadowing independent check.",
+        "Merged PTT two-frame pause.",
+        "Handsfree bubble 1.",
+        "Handsfree bubble 2.",
+        "Slow Turn A.",
+        "Fast Turn B.",
     ]
 
     py_server.is_hybrid_available = lambda: True
@@ -149,12 +156,15 @@ async def main() -> int:
             if cand in prompt_blob:
                 matched = cand
                 break
+        if task == "coach" and delayed_coach_target[0] and matched == delayed_coach_target[0]:
+            time.sleep(2.2)
         payload = json.dumps({
             "userHeard": matched,
             "intendedMeaning": matched,
             "detectedTargetLang": "en",
             "naturalRewrite": matched,
             "naturalRewriteZh": matched,
+            "topPriorityFix": matched,
             "pronunciationSummary": "Measured cleanly.",
             "aiReply": f"Got {matched}",
             "aiReplyZh": matched,
@@ -396,6 +406,97 @@ async def main() -> int:
                 "P0-2 Independent Turn & Shadowing modes still execute independent /asr verification",
                 c_turn == 200 and c_sh == 200 and len(asr_calls) == 6 and asr_calls[-1]["entry"] == "/asr" and asr_calls[-2]["entry"] == "/asr",
                 f"turn_status={c_turn}, shadow_status={c_sh}, total_asr={len(asr_calls)}",
+            )
+
+            # 5. PTT 2-frame (~160ms) release & re-press merges cleanly into 1 WS ASR call & 1 sidecar card (0 /asr POSTs)
+            before_asr = len(asr_calls)
+            before_coach = await cdp_eval(ws, box, "window.__coachResponses.length")
+            await cdp_eval(ws, box, """
+            (async () => {
+              document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 8; i++) { window.__emitMockPCM(9000); await new Promise(r => setTimeout(r, 40)); }
+              document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 2; i++) { window.__emitMockPCM(0); await new Promise(r => setTimeout(r, 40)); }
+              document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 8; i++) { window.__emitMockPCM(7000); await new Promise(r => setTimeout(r, 40)); }
+              document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 6; i++) { window.__emitMockPCM(0); await new Promise(r => setTimeout(r, 40)); }
+              return true;
+            })()
+            """)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if (await cdp_eval(ws, box, "window.__coachResponses.length")) >= before_coach + 1:
+                    break
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(0.25)
+            after_coach = await cdp_eval(ws, box, "window.__coachResponses.length")
+            new_asr = asr_calls[before_asr:]
+            check(
+                "PTT 2-frame (160ms) release merges into 1 WS ASR call and 1 sidecar card (0 /asr POSTs)",
+                len(new_asr) == 1 and new_asr[0]["entry"] == "/ws/live" and after_coach == before_coach + 1,
+                f"new_asr={new_asr}, coach_delta={after_coach - before_coach}",
+            )
+
+            # 6. Hands-free 10-frame (~800ms) pause creates 2 distinct user bubbles and 2 WS ASR calls
+            before_asr = len(asr_calls)
+            await cdp_eval(ws, box, "document.getElementById('chk-live-ptt').checked = false; true")
+            await cdp_eval(ws, box, """
+            (async () => {
+              for (let i = 0; i < 8; i++) { window.__emitMockPCM(9000); await new Promise(r => setTimeout(r, 40)); }
+              for (let i = 0; i < 10; i++) { window.__emitMockPCM(0); await new Promise(r => setTimeout(r, 40)); }
+              for (let i = 0; i < 8; i++) { window.__emitMockPCM(7000); await new Promise(r => setTimeout(r, 40)); }
+              for (let i = 0; i < 12; i++) { window.__emitMockPCM(0); await new Promise(r => setTimeout(r, 40)); }
+              return true;
+            })()
+            """)
+            await asyncio.sleep(0.5)
+            user_bubbles = await cdp_eval(ws, box, "Array.from(document.querySelectorAll('.msg.user .bubble')).map(e => e.textContent)")
+            hf_asr = asr_calls[before_asr:]
+            await cdp_eval(ws, box, "document.getElementById('chk-live-ptt').checked = true; true")
+            check(
+                "Hands-free 10-frame pause preserves both user bubbles with 0 extra /asr calls",
+                len(hf_asr) == 2
+                and all(x["entry"] == "/ws/live" for x in hf_asr)
+                and any("Handsfree bubble 1." in b for b in user_bubbles)
+                and any("Handsfree bubble 2." in b for b in user_bubbles),
+                f"hf_asr_entries={[x['entry'] for x in hf_asr]}, tail_bubbles={user_bubbles[-3:]}",
+            )
+
+            # 7. Delayed earlier sidecar response (2.2s) MUST NOT overwrite newer turn's active coaching card
+            before_coach = await cdp_eval(ws, box, "window.__coachResponses.length")
+            # Turn A (slow sidecar 2.2s)
+            await cdp_eval(ws, box, """
+            (async () => {
+              document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 8; i++) { window.__emitMockPCM(9000); await new Promise(r => setTimeout(r, 35)); }
+              document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 4; i++) { window.__emitMockPCM(0); await new Promise(r => setTimeout(r, 35)); }
+              return true;
+            })()
+            """)
+            await asyncio.sleep(0.25)
+            # Turn B (fast sidecar) right away while Turn A sidecar is still sleeping!
+            await cdp_eval(ws, box, """
+            (async () => {
+              document.dispatchEvent(new KeyboardEvent('keydown', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 8; i++) { window.__emitMockPCM(8000); await new Promise(r => setTimeout(r, 35)); }
+              document.dispatchEvent(new KeyboardEvent('keyup', { code: 'Space', key: ' ', bubbles: true }));
+              for (let i = 0; i < 4; i++) { window.__emitMockPCM(0); await new Promise(r => setTimeout(r, 35)); }
+              return true;
+            })()
+            """)
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                if (await cdp_eval(ws, box, "window.__coachResponses.length")) >= before_coach + 2:
+                    break
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(0.2)
+            active_panel_text = await cdp_eval(ws, box, "document.getElementById('coach-panel')?.textContent || ''")
+            check(
+                "Delayed Turn A sidecar response does NOT overwrite newer Turn B active coaching card",
+                "Fast Turn B." in active_panel_text and "Slow Turn A." not in active_panel_text,
+                f"coach_panel_has_B={'Fast Turn B.' in active_panel_text}, has_A={'Slow Turn A.' in active_panel_text}",
             )
 
     finally:

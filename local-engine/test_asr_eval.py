@@ -250,6 +250,10 @@ class TestASREvaluationMetrics(unittest.TestCase):
         self.assertIsNone(extract_consensus_mandarin("一括払い", "卡嘴了", "对，一卡次巴拉伊。"))
 
         # Full-candidate agreement after 1-to-1 Traditional->Simplified glyph folding succeeds cleanly
+        self.assertIsNone(extract_consensus_mandarin("仮", "下午3点", "下午5点"))
+        self.assertIsNone(extract_consensus_mandarin("仮", "买A款", "买B款"))
+        self.assertIsNone(extract_consensus_mandarin("仮", "每斤2.5元", "每斤25元"))
+        self.assertEqual(extract_consensus_mandarin("仮", "下午3點", "下午3点。"), "下午3点")
         self.assertEqual(extract_consensus_mandarin("雑チ", "早起", "早起。"), "早起")
         self.assertEqual(extract_consensus_mandarin("充電", "充電的地方", "充电的地方。"), "充电的地方")
 
@@ -474,6 +478,123 @@ class TestASREvaluationMetrics(unittest.TestCase):
                 self.assertEqual(r2["verbatimTranscript"], "No hang.")
                 self.assertFalse(server.hub.gpu_lock.locked())
                 server.hub.hybrid_asr.shutdown()
+
+    def test_pure_en_all_wrong_chinese_and_blind20_multispan_synthetic_checks(self):
+        import io
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        import soundfile as sf
+
+        scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import eval_blind20 as b20
+
+        # 1. Pure English transcribed as completely unrelated Chinese MUST report high WER, FP flag, and fail gate!
+        c_en_bad = evaluate_asr_case("pure_en", "Can I have the blue one?", [("en", "Can I have the blue one?")], "", "想要红的")
+        self.assertIsNotNone(c_en_bad["pureEnWER"])
+        self.assertGreaterEqual(c_en_bad["pureEnWER"], 1.0)
+        self.assertTrue(c_en_bad["pureEnZhFalsePositive"])
+        self.assertIn("high_en_wer", c_en_bad["errorTypes"])
+        self.assertIn("false_positive_zh_flag", c_en_bad["errorTypes"])
+        self.assertFalse(summarize_asr_corpus([c_en_bad])["integrityGatePassed"])
+
+        # 2. Multi-span bracketed reference parsing & separate per-span accounting + missing-item refusal
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "blind20"
+            bdir.mkdir()
+            wav_buf = io.BytesIO()
+            sf.write(wav_buf, np.ones(8000, dtype=np.float32) * 0.05, 16000, format="WAV", subtype="PCM_16")
+            wav_bytes = wav_buf.getvalue()
+
+            # Missing WAVs / blank references MUST return ok=False
+            (bdir / "references.tsv").write_text("id\tgroup\tlang\tspoken_with_zh_in_brackets\tmeaning\nb01\tja_zh\tja\t\t\n", encoding="utf-8")
+            inc = b20.evaluate_blind20_corpus(bdir, transcribe_fn=lambda wb, lg: {"verbatimTranscript": "x"})
+            self.assertFalse(inc["ok"])
+            self.assertEqual(len(inc["missingWavs"]), 20)
+
+            # Full 20 synthetic items: b08 has TWO Chinese spans (1 primary retained, 1 candidate-only),
+            # b04 has a wrong auto-replacement ("下午5点" vs "[下午3点]"), b20 pure_en outputs wrong Chinese "想要红的"
+            tsv_rows = ["id\tgroup\tlang\tspoken_with_zh_in_brackets\tmeaning"]
+            recs = {}
+            fake_outputs = {}
+            for i in range(1, 21):
+                pid = f"b{i:02d}"
+                (bdir / f"{pid}.wav").write_bytes(wav_bytes)
+                recs[pid] = {"wavFile": f"{pid}.wav", "durationSec": 0.5}
+                if i == 4:
+                    grp, lg = "ja_zh", "ja"
+                    ref_s = "日曜日の [下午3点] に予約したいです。"
+                    fake_outputs[pid] = {
+                        "verbatimTranscript": "日曜日の下午5点に予約したいです。",
+                        "replacedSpans": [{"ja": "午後", "svZh": "下午5点", "qwenZh": "下午5点", "chosen": "下午5点"}],
+                        "segments": [],
+                    }
+                elif i == 8:
+                    grp, lg = "ja_zh", "ja"
+                    ref_s = "急用で [临时有事] になったので、[改天] にしましょう。"
+                    fake_outputs[pid] = {
+                        "verbatimTranscript": "急用で临时有事になったので、カイテンにしましょう。",
+                        "replacedSpans": [{"ja": "リンジ", "svZh": "临时有事", "qwenZh": "临时有事", "chosen": "临时有事"}],
+                        "segments": [
+                            {"text": "カイテン", "lang": "uncertain", "zhCandidate": "改天", "uncertain": True, "scorable": False}
+                        ],
+                    }
+                elif i <= 8:
+                    grp, lg = "ja_zh", "ja"
+                    ref_s = "このサイズを [换一下] お願いします。"
+                    fake_outputs[pid] = {
+                        "verbatimTranscript": "このサイズを换一下お願いします。",
+                        "replacedSpans": [{"ja": "フアン", "chosen": "换一下"}],
+                        "segments": [],
+                    }
+                elif i <= 14:
+                    grp, lg = "pure_ja", "ja"
+                    ref_s = "日曜日は駅の前で会いましょう。"
+                    fake_outputs[pid] = {"verbatimTranscript": "日曜日は駅の前で会いましょう。", "segments": []}
+                elif i <= 18:
+                    grp, lg = "en_zh", "en"
+                    ref_s = "We cannot delay this [报销] until next week."
+                    fake_outputs[pid] = {"verbatimTranscript": "We cannot delay this 报销 until next week.", "segments": []}
+                elif i == 19:
+                    grp, lg = "pure_en", "en"
+                    ref_s = "I go hiking every Saturday morning."
+                    fake_outputs[pid] = {"verbatimTranscript": "I go hiking every Saturday morning.", "segments": []}
+                else:
+                    grp, lg = "pure_en", "en"
+                    ref_s = "Can I have the blue one?"
+                    fake_outputs[pid] = {"verbatimTranscript": "想要红的", "segments": []}
+                tsv_rows.append(f"{pid}\t{grp}\t{lg}\t{ref_s}\ttest meaning {pid}")
+
+            (bdir / "references.tsv").write_text("\n".join(tsv_rows) + "\n", encoding="utf-8")
+            (bdir / "manifest.json").write_text(json.dumps({"recordings": recs}), encoding="utf-8")
+
+            calls = []
+            def stub_asr(wb, lg):
+                pid = f"b{len(calls) + 1:02d}"
+                calls.append((pid, lg))
+                return fake_outputs[pid]
+
+            rep = b20.evaluate_blind20_corpus(bdir, transcribe_fn=stub_asr)
+            self.assertTrue(rep["ok"], f"Expected complete 20-item evaluation: {rep['errors']}")
+            # Verify explicit ja/en routing (14 ja + 6 en)
+            self.assertEqual([lg for _, lg in calls], ["ja"] * 14 + ["en"] * 6)
+            # b01..b08 have 9 total annotated Chinese spans (b08 has 2 separate spans!):
+            # 6 items primary + b08 span#1 primary = 7 primary; b08 span#2 = 1 candidate_only; b04 wrong replacement = 1 missed + 1 wrongReplacement
+            jz_sum = rep["groups"]["ja_zh"]
+            self.assertEqual(jz_sum["totalAnnotatedZhSpans"], 9)
+            self.assertEqual(jz_sum["primaryRetainedCount"], 7)
+            self.assertEqual(jz_sum["candidateOnlyCount"], 1)
+            self.assertEqual(jz_sum["missedCount"], 1)
+            self.assertEqual(jz_sum["wrongReplacementCount"], 1)
+            # b20 pure_en all-wrong Chinese is clearly visible (WER >= 0.5 avg across 2 items, 1/2 zhFalsePositives)
+            pe_sum = rep["groups"]["pure_en"]
+            self.assertGreaterEqual(pe_sum["avgPureEnWER"], 0.5)
+            self.assertEqual(pe_sum["zhFalsePositiveCount"], 1)
+            self.assertIn("NOT_TESTED", rep["mentorReplyEvaluation"])
 
 
 if __name__ == "__main__":

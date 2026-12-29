@@ -292,7 +292,7 @@ def classify_zh_span_semantics(
       - 'not_applicable': pure target-language control item
     """
     target_clean = strip_punct(zh_target)
-    if not target_clean or group == "pure_ja":
+    if not target_clean or group in ("pure_ja", "pure_en"):
         return {
             "status": "not_applicable",
             "realizedSpan": None,
@@ -303,12 +303,13 @@ def classify_zh_span_semantics(
 
     target_fold = normalize_trad_glyphs(target_clean)
     if zh_tier not in ("exact_simplified", "trad_glyph_normalized"):
+        has_sub_evidence = bool(realized_ja_slot) or bool(RE_HAN_CHARS.search(raw_transcript))
         return {
             "status": "omitted_or_substituted",
             "realizedSpan": realized_ja_slot or None,
             "extraZhChars": "",
             "polarityInverted": False,
-            "needsManualReview": zh_tier == "near_1char_typo",
+            "needsManualReview": (zh_tier == "near_1char_typo") or has_sub_evidence,
         }
 
     if group == "en_zh":
@@ -347,7 +348,7 @@ def classify_zh_span_semantics(
             "realizedSpan": realized,
             "extraZhChars": extra,
             "polarityInverted": True,
-            "needsManualReview": False,
+            "needsManualReview": True,
         }
 
     return {
@@ -383,6 +384,9 @@ def evaluate_asr_case(
     realized_ja_slot = ""
     pure_ja_cer: float | None = None
     pure_ja_zh_fp = False
+    pure_en_wer: float | None = None
+    pure_en_recall: float | None = None
+    pure_en_zh_fp = False
 
     if group == "en_zh":
         ref_en_words = extract_en_words(" ".join(txt for lg, txt in parts if lg == "en"))
@@ -414,6 +418,24 @@ def evaluate_asr_case(
         if pure_ja_zh_fp:
             errors.append("false_positive_zh_flag")
 
+    elif group == "pure_en":
+        ref_en_words = extract_en_words(expected)
+        # Count unexpected CJK / Kana characters as token errors so e.g. "Can I have..." -> "想要红的" or "... 谢谢" is penalized!
+        cjk_intrusions = re.findall(r"[\u3040-\u30FF\u4E00-\u9FFF]", raw)
+        hyp_en_tokens = extract_en_words(raw) + cjk_intrusions
+        if ref_en_words:
+            dist = edit_distance_seq(ref_en_words, hyp_en_tokens)
+            pure_en_wer = round(dist / len(ref_en_words), 3)
+            pure_en_recall = round(lcs_length(ref_en_words, hyp_en_tokens) / len(ref_en_words), 3)
+            if pure_en_wer > 0.40 or pure_en_recall < 0.6:
+                errors.append("high_en_wer")
+        pure_en_zh_fp = bool(RE_HAN_CHARS.search(raw)) or bool(has_chinese_bridge(raw, "en"))
+        if pure_en_zh_fp:
+            errors.append("false_positive_zh_flag")
+
+    else:
+        errors.append(f"unsupported_group:{group}")
+
     zh_sem = classify_zh_span_semantics(group, zh_target, raw, zh_tier, realized_ja_slot)
     if zh_sem["status"] == "polarity_inverted":
         errors.append("zh_polarity_inverted")
@@ -439,6 +461,9 @@ def evaluate_asr_case(
         "jaContextRecall": ja_recall,
         "pureJaCER": pure_ja_cer,
         "pureJaZhFalsePositive": pure_ja_zh_fp,
+        "pureEnWER": pure_en_wer,
+        "pureEnRecall": pure_en_recall,
+        "pureEnZhFalsePositive": pure_en_zh_fp,
         "errorTypes": errors,
     }
 
@@ -456,6 +481,8 @@ def summarize_asr_corpus(case_results: list[dict[str, Any]]) -> dict[str, Any]:
     en_cases = [c for c in case_results if c["group"] == "en_zh"]
     ja_cases = [c for c in case_results if c["group"] == "ja_zh"]
     pure_ja = [c for c in case_results if c["group"] == "pure_ja"]
+    pure_en = [c for c in case_results if c["group"] == "pure_en"]
+    unknown_groups = [c["group"] for c in case_results if c["group"] not in ("en_zh", "ja_zh", "pure_ja", "pure_en")]
 
     def avg(vals: list[float]) -> float:
         return round(sum(vals) / len(vals), 3) if vals else 0.0
@@ -467,6 +494,10 @@ def summarize_asr_corpus(case_results: list[dict[str, Any]]) -> dict[str, Any]:
     pja_cer = avg([c["pureJaCER"] for c in pure_ja if c["pureJaCER"] is not None])
     pja_faithful = sum(1 for c in pure_ja if c["nonEmpty"] and (c["pureJaCER"] is not None and c["pureJaCER"] <= 0.35))
     pja_zh_fp = sum(1 for c in pure_ja if c["pureJaZhFalsePositive"])
+    pen_wer = avg([c["pureEnWER"] for c in pure_en if c.get("pureEnWER") is not None])
+    pen_rec = avg([c["pureEnRecall"] for c in pure_en if c.get("pureEnRecall") is not None])
+    pen_faithful = sum(1 for c in pure_en if c["nonEmpty"] and (c.get("pureEnWER") is not None and c["pureEnWER"] <= 0.35) and not c.get("pureEnZhFalsePositive"))
+    pen_zh_fp = sum(1 for c in pure_en if c.get("pureEnZhFalsePositive"))
 
     def count_tiers(items: list[dict[str, Any]]):
         exact = sum(1 for c in items if c["zhMatchTier"] == "exact_simplified")
@@ -507,6 +538,20 @@ def summarize_asr_corpus(case_results: list[dict[str, Any]]) -> dict[str, Any]:
         gate_failures.append(f"pure_ja_transcription_degraded (avg_cer={pja_cer}, faithful={pja_faithful}/{len(pure_ja)})")
     if pure_ja and pja_zh_fp > 0:
         gate_failures.append(f"pure_ja_zh_false_positives ({pja_zh_fp})")
+    if pure_en and (pen_wer > 0.35 or pen_rec < 0.70 or pen_faithful < max(1, int(len(pure_en) * 0.75))):
+        gate_failures.append(f"pure_en_transcription_degraded (avg_wer={pen_wer}, recall={pen_rec}, faithful={pen_faithful}/{len(pure_en)})")
+    if pure_en and pen_zh_fp > 0:
+        gate_failures.append(f"pure_en_zh_false_positives ({pen_zh_fp})")
+    if unknown_groups:
+        gate_failures.append(f"unsupported_groups ({sorted(set(unknown_groups))})")
+    if any(
+        (c["group"] == "en_zh" and c["enContextWER"] is None)
+        or (c["group"] == "ja_zh" and c["jaContextCER"] is None)
+        or (c["group"] == "pure_ja" and c["pureJaCER"] is None)
+        or (c["group"] == "pure_en" and c.get("pureEnWER") is None)
+        for c in case_results
+    ):
+        gate_failures.append("missing_required_group_metric")
     if (en_cases or ja_cases) and (en_zh_tiers["glyphNormalizedHits"] + ja_zh_tiers["glyphNormalizedHits"]) == 0:
         gate_failures.append("zero_chinese_bridge_retention")
     if total_polarity_inv > 0:
@@ -531,6 +576,13 @@ def summarize_asr_corpus(case_results: list[dict[str, Any]]) -> dict[str, Any]:
             "faithfulCount": pja_faithful,
             "avgCER": pja_cer,
             "zhFalsePositives": pja_zh_fp,
+        },
+        "pureEn": {
+            "total": len(pure_en),
+            "faithfulCount": pen_faithful,
+            "avgWER": pen_wer,
+            "avgRecall": pen_rec,
+            "zhFalsePositives": pen_zh_fp,
         },
         "integrityGatePassed": len(gate_failures) == 0,
         "gateFailures": gate_failures,
